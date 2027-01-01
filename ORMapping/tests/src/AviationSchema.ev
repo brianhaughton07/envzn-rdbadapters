@@ -1,0 +1,20 @@
+// AviationSchema.ev — creates the reference model's tables (ormapping-design.md §1.1).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+NAMESPACE AviationSchema {
+    METHOD create(MUTABLE REFERENCE ORMapping::ORBroker b) RETURNS STATUS {
+        IF LocationMap.createTable(b) IS FAILURE THEN { RETURN (FAILURE("location")) }
+        IF CrewMap.createTable(b) IS FAILURE THEN { RETURN (FAILURE("crew")) }
+        IF AircraftMap.createTable(b) IS FAILURE THEN { RETURN (FAILURE("aircraft")) }
+        IF FlightPlanMap.createTable(b) IS FAILURE THEN { RETURN (FAILURE("flight_plan")) }
+        IF FlightLegMap.createTable(b) IS FAILURE THEN { RETURN (FAILURE("flight_leg")) }
+        IF FlightMap.createTable(b) IS FAILURE THEN { RETURN (FAILURE("flight")) }
+        IF GadgetMap.createTable(b) IS FAILURE THEN { RETURN (FAILURE("gadget")) }
+        RETURN (SUCCESS)
+    }
+}

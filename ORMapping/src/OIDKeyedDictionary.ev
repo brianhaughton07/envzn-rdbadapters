@@ -1,0 +1,268 @@
+// OIDKeyedDictionary.ev — the identity map's storage (ormapping-design.md §5.1, E3a/E4).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// Owns one value per identity, without copying it: `add` takes ownership, and `lookup`
+/// lends a MUTABLE REFERENCE to the stored value. Linear-probe open addressing over three
+/// parallel arrays (the identities' uint128 values, the values, occupancy); an identity's home slot is its hash
+/// masked to the power-of-two table, which stays at most three-quarters full.
+TEMPLATE: GIVEN TYPE R IS Identified:
+CLASS OIDKeyedDictionary[R] {
+    // Each slot's identity, as a uint128 value; stale in a slot that is not live.
+    PRIVATE uint128[] keys
+    // Each slot's value; EMPTY in a slot that is not live.
+    PRIVATE R[] values
+    // Whether each slot holds a value.
+    PRIVATE boolean[] live
+    // How many slots are live.
+    PRIVATE int64 count
+    // The number of slots, a power of two.
+    PRIVATE int64 cap
+    // cap - 1, the mask that turns a hash into a slot.
+    PRIVATE uint64 mask
+
+    /// Creates an empty dictionary of 16 slots.
+    INIT() {
+        .count = 0
+        allocate(16)
+    }
+
+    /// Takes ownership of `value` under `id`.
+    ///
+    /// Doubles the table first when this add would take it past three-quarters full.
+    ///
+    /// Cost:    O(1) expected; O(n) when the table grows.
+    /// Fails:   STATUS FAILURE for the null identity ("a null identity can't be a key"), or
+    ///          one already present ("identity already present"); the value is then dropped
+    ///          and the present one kept.
+    MODIFY METHOD add(ObjectIdentity id, R value) RETURNS STATUS {
+        IF id->isNull() THEN { RETURN (FAILURE("a null identity can't be a key")) }
+        IF (.count + 1) * 4 > .cap * 3 THEN { grow() }
+        int64 slot = home(id)
+        WHILE .live[slot] DO {
+            IF .keys[slot] == id.oid THEN { RETURN (FAILURE("identity already present")) }
+            slot = next(slot)
+        }
+        .keys[slot] = id.oid
+        .values[slot] := value
+        .live[slot] = TRUE
+        .count = .count + 1
+        RETURN (SUCCESS)
+    }
+
+    /// Lends the value stored under `id`, to read or change in place.
+    ///
+    /// Cost:    O(1) expected.
+    /// Fails:   STATUS FAILURE ("no such identity") when `id` is absent or null.
+    MODIFY METHOD lookup(ObjectIdentity id) RETURNS (MUTABLE REFERENCE R value | STATUS status) {
+        int64 slot = find(id)
+        IF slot < 0 THEN {
+            status = FAILURE("no such identity")
+            RETURN (status)
+        }
+        value =@ .values[slot]
+        RETURN (value)
+    }
+
+    /// Whether a value is stored under `id`; FALSE for the null identity.
+    ///
+    /// Cost:    O(1) expected.
+    /// Fails:   never.
+    METHOD contains(ObjectIdentity id) RETURNS boolean { RETURN (find(id) >= 0) }
+
+    /// Removes and drops the value stored under `id`.
+    ///
+    /// Backward-shift deletion: later members of the probe run move up into the hole, so
+    /// lookups never need tombstones. A slot-indexed scan in progress may see a value move.
+    ///
+    /// Cost:    O(1) expected.
+    /// Fails:   STATUS FAILURE ("no such identity") when `id` is absent or null.
+    MODIFY METHOD remove(ObjectIdentity id) RETURNS STATUS {
+        int64 hole = find(id)
+        IF hole < 0 THEN { RETURN (FAILURE("no such identity")) }
+        .values[hole] := EMPTY
+        closeHole(hole)
+        RETURN (SUCCESS)
+    }
+
+    /// Removes the value stored under `id` and hands it to the caller: how a Rep is re-keyed.
+    ///
+    /// Cost:    O(1) expected.
+    /// Fails:   STATUS FAILURE ("no such identity") when `id` is absent or null.
+    MODIFY METHOD take(ObjectIdentity id) RETURNS (R value | STATUS status) {
+        int64 hole = find(id)
+        IF hole < 0 THEN {
+            status = FAILURE("no such identity")
+            RETURN (status)
+        }
+        // An element can't be moved out of its slot (E6040): swap it to the end, take it
+        // from there (no tail to shift), refill the end, and swap the refill back.
+        int64 last = .values.length - 1
+        .values->swap(hole, last)
+        value := .values->remove(last)
+        .values[.values.length] := EMPTY
+        .values->swap(hole, last)
+        closeHole(hole)
+        RETURN (value)
+    }
+
+    /// Marks slot `empty`, the hole just left, not live, and shifts the rest of its probe run
+    /// back into it.
+    PRIVATE MODIFY METHOD closeHole(int64 empty) {
+        int64 hole = empty
+        .live[hole] = FALSE
+        .count = .count - 1
+        int64 j = next(hole)
+        WHILE .live[j] DO {
+            int64 h = slotOf(.keys[j], .mask)
+            // j's entry stays only if its home lies cyclically in (hole, j]
+            boolean stays = FALSE
+            IF hole < j THEN { stays = (h > hole) AND (h <= j) }
+            ELSE { stays = (h > hole) OR (h <= j) }
+            IF NOT stays THEN {
+                .values->swap(hole, j)
+                .keys[hole] = .keys[j]
+                .live[hole] = TRUE
+                .live[j] = FALSE
+                hole = j
+            }
+            j = next(j)
+        }
+    }
+
+    /// Drops every value; the table keeps its size.
+    ///
+    /// Cost:    O(capacity).
+    /// Fails:   never.
+    MODIFY METHOD clear() {
+        FOR (int64 s = 0; s < .cap; s++) {
+            IF .live[s] THEN {
+                .values[s] := EMPTY
+                .live[s] = FALSE
+            }
+        }
+        .count = 0
+    }
+
+    /// Returns how many values are stored.
+    ///
+    /// Fails:   never.
+    METHOD size() RETURNS int64 { RETURN (.count) }
+
+    /// Returns the number of slots: the range of a slot scan.
+    ///
+    /// Fails:   never.
+    METHOD capacity() RETURNS int64 { RETURN (.cap) }
+
+    // Slot iteration, for a scan of every value: each slot in 0 ..< capacity(), live or not.
+    /// Whether `slot` holds a value.
+    ///
+    /// Expects: slot is in 0 ..< capacity().
+    /// Fails:   PANIC IndexOutOfBoundsError when slot is outside 0 ..< capacity().
+    METHOD isLive(int64 slot) RETURNS boolean { RETURN (.live[slot]) }
+
+    /// Returns the identity stored at `slot`.
+    ///
+    /// Expects: slot is in 0 ..< capacity() and live; a slot that is not live yields a stale
+    ///          or null identity.
+    /// Fails:   PANIC IndexOutOfBoundsError when slot is outside 0 ..< capacity().
+    METHOD keyAt(int64 slot) RETURNS ObjectIdentity {
+        ObjectIdentity id := CREATE ObjectIdentity(.keys[slot])
+        RETURN (id)
+    }
+
+    /// Lends the value at `slot`, to read or change in place.
+    ///
+    /// Expects: slot is in 0 ..< capacity().
+    /// Fails:   STATUS FAILURE ("empty slot") when the slot is not live; PANIC
+    ///          IndexOutOfBoundsError when slot is outside 0 ..< capacity().
+    MODIFY METHOD atSlot(int64 slot) RETURNS (MUTABLE REFERENCE R value | STATUS status) {
+        IF NOT .live[slot] THEN {
+            status = FAILURE("empty slot")
+            RETURN (status)
+        }
+        value =@ .values[slot]
+        RETURN (value)
+    }
+
+    /// Returns the slot holding `id`; -1 when it is absent or null.
+    PRIVATE METHOD find(ObjectIdentity id) RETURNS int64 {
+        IF id->isNull() THEN { RETURN (-1) }
+        int64 slot = home(id)
+        WHILE .live[slot] DO {
+            IF .keys[slot] == id.oid THEN { RETURN (slot) }
+            slot = next(slot)
+        }
+        RETURN (-1)
+    }
+
+    /// Returns `id`'s home slot in the current table.
+    PRIVATE METHOD home(ObjectIdentity id) RETURNS int64 { RETURN (slotOf(id.oid, .mask)) }
+
+    /// Returns the home slot of `key`'s value in a table of `m` + 1 slots: ObjectIdentity's
+    /// hash, masked.
+    PRIVATE METHOD slotOf(uint128 key, uint64 m) RETURNS int64 {
+        ObjectIdentity id := CREATE ObjectIdentity(key)
+        RETURN (NumericUtilities.toInt64(id->hash() BAND m))
+    }
+
+    /// Returns the slot after `slot`, wrapping at the end of the table.
+    PRIVATE METHOD next(int64 slot) RETURNS int64 {
+        RETURN (NumericUtilities.toInt64(NumericUtilities.toUint64(slot + 1) BAND .mask))
+    }
+
+    /// Replaces the table with `n` empty slots; `n` must be a power of two.
+    PRIVATE MODIFY METHOD allocate(int64 n) {
+        uint128[] k = CREATE(n)
+        R[] v = CREATE(n)
+        boolean[] l = CREATE(n)
+        FOR (int64 i = 0; i < n; i++) {
+            k[k.length] = 0
+            v[v.length] := EMPTY
+            l[l.length] = FALSE
+        }
+        .keys := k
+        .values := v
+        .live := l
+        .cap = n
+        .mask = NumericUtilities.toUint64(n - 1)
+    }
+
+    /// Doubles the table and MOVES each value across.
+    ///
+    /// A field's array can't be moved into a local (E2063), so the new table is built in
+    /// locals; the old values are taken from the end, where `remove(i)` shifts nothing.
+    PRIVATE MODIFY METHOD grow() {
+        int64 n = .cap * 2
+        uint64 m = NumericUtilities.toUint64(n - 1)
+        uint128[] k = CREATE(n)
+        R[] v = CREATE(n)
+        boolean[] l = CREATE(n)
+        FOR (int64 i = 0; i < n; i++) {
+            k[k.length] = 0
+            v[v.length] := EMPTY
+            l[l.length] = FALSE
+        }
+        FOR (int64 i = .cap - 1; i >= 0; i--) {
+            R moving := .values->remove(i)
+            IF .live[i] THEN {
+                int64 slot = slotOf(.keys[i], m)
+                WHILE l[slot] DO {
+                    slot = NumericUtilities.toInt64(NumericUtilities.toUint64(slot + 1) BAND m)
+                }
+                k[slot] = .keys[i]
+                v[slot] := moving
+                l[slot] = TRUE
+            }
+        }
+        .keys := k
+        .values := v
+        .live := l
+        .cap = n
+        .mask = m
+    }
+}

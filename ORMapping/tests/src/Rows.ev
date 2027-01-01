@@ -1,0 +1,56 @@
+// Rows.ev — what the person table holds, read past ORMapping.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS Rows {
+    INIT() { }
+
+    METHOD hexOf(ORMapping::ObjectIdentity id) RETURNS String {
+        String dashed := id->toString()
+        DynamicString plain := CREATE DynamicString()
+        FOR (int64 i = 0; i < dashed->length(); i++) {
+            IF dashed[i] != '-' THEN { IF plain->append(dashed[i]) IS FAILURE THEN { UNREACHABLE! } }
+        }
+        RETURN (plain->toString())
+    }
+
+    METHOD count(MUTABLE REFERENCE ORMapping::ORMapper m) RETURNS int64 {
+        Probe p := CREATE Probe()
+        RETURN (p->count(m->brokerFor("t"), "SELECT count(*) FROM person"))
+    }
+
+    /// The row's name, or "<none>" if there is no row.
+    METHOD name(MUTABLE REFERENCE ORMapping::ORMapper m, ORMapping::ObjectIdentity id) RETURNS String {
+        Probe p := CREATE Probe()
+        IF p->count(m->brokerFor("t"), ("SELECT count(*) FROM person WHERE oid = x'$1'")->format(hexOf(id))) != 1 THEN { RETURN ("<none>") }
+        RETURN (p->text(m->brokerFor("t"), ("SELECT name FROM person WHERE oid = x'$1'")->format(hexOf(id))))
+    }
+
+    METHOD age(MUTABLE REFERENCE ORMapping::ORMapper m, ORMapping::ObjectIdentity id) RETURNS int64 {
+        Probe p := CREATE Probe()
+        RETURN (p->count(m->brokerFor("t"), ("SELECT age FROM person WHERE oid = x'$1'")->format(hexOf(id))))
+    }
+
+    METHOD version(MUTABLE REFERENCE ORMapping::ORMapper m, ORMapping::ObjectIdentity id) RETURNS int64 {
+        Probe p := CREATE Probe()
+        RETURN (p->count(m->brokerFor("t"), ("SELECT version FROM person WHERE oid = x'$1'")->format(hexOf(id))))
+    }
+
+    /// Inserts a committed row directly and returns its identity.
+    METHOD seed(MUTABLE REFERENCE ORMapping::ORMapper m, REFERENCE String name, int64 age) RETURNS ORMapping::ObjectIdentity {
+        ORMapping::ObjectIdentity id := ORMapping::OIDFactory.generateOID()
+        IF m->brokerFor("t")->exec(("INSERT INTO person VALUES (x'$1', 1, '$2', $3)")->format(hexOf(id), name, age)) IS FAILURE THEN { printline("seed failed") }
+        RETURN (id)
+    }
+
+    /// The name the transaction sees, or "<" + the FAILURE's message + ">".
+    METHOD seen(REFERENCE TestPerson p, MUTABLE REFERENCE ORMapping::Transaction tx) RETURNS String {
+        String s = ""
+        IF p->name(tx) THEN { s := $RETURNED } ELSE { s := ("<$1>")->format($ERR_MESSAGE) }
+        RETURN (s)
+    }
+}

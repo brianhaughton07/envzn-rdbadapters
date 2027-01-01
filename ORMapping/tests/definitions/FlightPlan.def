@@ -1,0 +1,2 @@
+CLASS FlightPlan
+REQUIRED ATTRIBUTE text document

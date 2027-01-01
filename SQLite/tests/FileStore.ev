@@ -1,0 +1,257 @@
+// FileStore.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// Phase 7 — the V1 surface end to end, as one small "file store" on a real
+// file: files go in under a transaction, are found by name, listed with size
+// totals, read by rowid, deleted (once rolled back, once committed), and the
+// committed state is read back after a read-only reopen. Every V1 method of
+// Database, Statement, SqlRow and DBString runs at least once.
+CLASS FileStore {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        String file = "/tmp/envzn_sqlite_filestore.db"
+        SQLite::DBString path := file INTO SQLite::DBString
+        binary[] readme := bytesOf("# Notes\nHello from Envzn: é and €.\n")
+        binary[] logo := [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D]
+        binary[] nothing := EMPTY
+
+        r->beginSection("file store: a schema, and three files stored in one transaction")
+        SQLite::Database db := CREATE SQLite::Database(path, SQLite::DatabaseMode.READ_WRITE_CREATE)
+        r->expectBool("not open before connect()", db->isOpen(), FALSE)
+        r->expectStatusSuccess("connect() creates or opens the file", db->connect())
+        r->expectBool("open after connect()", db->isOpen(), TRUE)
+        r->expectBool("the schema is made", runs(db, "DROP TABLE IF EXISTS files; CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, mime TEXT, created_at INTEGER NOT NULL, rating REAL, payload BLOB); CREATE INDEX files_by_mime ON files (mime)"), TRUE)
+
+        r->expectStatusSuccess("beginTransaction()", db->beginTransaction())
+        r->expectBool("inTransaction()", db->inTransaction(), TRUE)
+        SQLite::Statement ins := CREATE SQLite::Statement()
+        IF db->prepare(text("INSERT INTO files (name, mime, created_at, rating, payload) VALUES (?1, ?2, ?3, ?4, ?5)")) THEN { ins := $= }
+        r->expectInt("five parameters", ins->parameterCount(), 5)
+
+        r->expectStatusSuccess("bind readme.md's name", ins->bindText(1, text("readme.md")))
+        r->expectStatusSuccess("bind its mime", ins->bindText(2, text("text/markdown")))
+        r->expectStatusSuccess("bind its time", ins->bindInt64(3, 1760000000))
+        r->expectStatusSuccess("bind its rating", ins->bindFloat64(4, 3.0))
+        r->expectStatusSuccess("bind its payload", ins->bindBlob(5, readme))
+        r->expectInt("readme.md stored: one row", inserted(ins), 1)
+        int64 readmeId = db->lastInsertRowid()
+        r->expectInt("changes() agrees", db->changes(), 1)
+
+        r->expectStatusSuccess("bind logo.png's name", ins->bindText(1, text("logo.png")))
+        r->expectStatusSuccess("bind its mime", ins->bindText(2, text("image/png")))
+        r->expectStatusSuccess("bind its time", ins->bindInt64(3, 1760000100))
+        r->expectStatusSuccess("bind its rating", ins->bindFloat64(4, 4.5))
+        r->expectStatusSuccess("bind its payload, NULs inside", ins->bindBlob(5, logo))
+        r->expectInt("logo.png stored", inserted(ins), 1)
+        int64 logoId = db->lastInsertRowid()
+        r->expectBool("a new rowid", logoId != readmeId, TRUE)
+
+        r->expectStatusSuccess("clearBindings() sets every parameter NULL", ins->clearBindings())
+        r->expectStatusSuccess("bind empty.bin's name", ins->bindText(1, text("empty.bin")))
+        r->expectStatusSuccess("bind its time", ins->bindInt64(3, 1760000200))
+        r->expectStatusSuccess("bind an empty payload", ins->bindBlob(5, nothing))
+        r->expectInt("empty.bin stored, with no mime and no rating", inserted(ins), 1)
+        int64 emptyId = db->lastInsertRowid()
+
+        r->expectStatusSuccess("bind readme.md's name again", ins->bindText(1, text("readme.md")))
+        r->expectInt("a duplicate name is refused (UNIQUE)", inserted(ins), -1)
+        r->expectBool("the refused insert leaves the transaction open", db->inTransaction(), TRUE)
+        r->expectStatusSuccess("commitTransaction()", db->commitTransaction())
+        r->expectBool("no transaction after the commit", db->inTransaction(), FALSE)
+        r->expectInt("three files", count(db, "SELECT COUNT(*) FROM files"), 3)
+
+        r->beginSection("file store: a file found by name, every column read back")
+        SQLite::Statement byName := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT id, name, mime, created_at, rating, payload, length(payload) AS size FROM files WHERE name = ?1")) THEN { byName := $= }
+        r->expectInt("seven columns", byName->columnCount(), 7)
+        r->expectBool("column 6 is named 'size'", byName->columnName(6)->equals(text("size")), TRUE)
+        r->expectInt("'rating' is column 4", byName->columnIndex(text("rating")), 4)
+        r->expectStatusSuccess("bind 'logo.png'", byName->bindText(1, text("logo.png")))
+        r->expectBool("logo.png is found", advance(byName), TRUE)
+        r->expectBool("a current row", byName->hasCurrentRow(), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(byName)
+            r->expectBool("the row is current", row->isCurrent(), TRUE)
+            r->expectInt("the row has 7 columns", row->length(), 7)
+            r->expectBool("the row is not empty", row->isEmpty(), FALSE)
+            r->expectBool("the row names column 2 'mime'", row->columnName(2)->equals(text("mime")), TRUE)
+            int64 id = -1
+            IF row->getInt64(text("id")) THEN { id = $= }
+            r->expectInt("its id is the rowid the insert gave", id, logoId)
+            SQLite::DBString name := row->getText(text("name"))
+            String shown = ""
+            IF name->toString() THEN { shown := $= }
+            r->expectString("its name, back as a String", shown, "logo.png")
+            r->expectBool("its mime", row->getText(text("mime"))->equals(text("image/png")), TRUE)
+            int64 created = -1
+            IF row->getInt64(text("created_at")) THEN { created = $= }
+            r->expectInt("its time", created, 1760000100)
+            float64 rating = 0.0
+            IF row->getFloat64(text("rating")) THEN { rating = $= }
+            r->expectFloat("its rating", rating, 4.5, 0.0)
+            r->expectBool("its payload, byte for byte", sameBytes(row->getBlob(text("payload")), logo), TRUE)
+            int64 size = -1
+            IF row->getInt64(text("size")) THEN { size = $= }
+            r->expectInt("its size as sqlite3 measures it", size, 12)
+        }
+        r->expectBool("one match only", advance(byName), FALSE)
+        r->expectBool("no current row at the end", byName->hasCurrentRow(), FALSE)
+
+        r->expectStatusSuccess("reset() to search again", byName->reset())
+        r->expectStatusSuccess("bind 'empty.bin'", byName->bindText(1, text("empty.bin")))
+        r->expectBool("empty.bin is found", advance(byName), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(byName)
+            r->expectBool("its mime is NULL", row->isNull(text("mime")), TRUE)
+            r->expectBool("a NULL mime reads as EMPTY", row->getText(text("mime")) IS VALID, FALSE)
+            r->expectBool("its rating is NULL", row->isNull(4), TRUE)
+            boolean ratingRead = TRUE
+            IF row->getFloat64(4) THEN { }
+            ELSE { ratingRead = FALSE }
+            r->expectBool("a NULL rating is a FAILURE", ratingRead, FALSE)
+            r->expectBool("its payload is not NULL", row->isNull(text("payload")), FALSE)
+            r->expectInt("its payload is zero-length", row->getBlob(5).length, 0)
+        }
+        r->expectStatusSuccess("reset()", byName->reset())
+        r->expectStatusSuccess("bind an unknown name", byName->bindText(1, text("nope.txt")))
+        r->expectBool("an unknown name finds nothing", advance(byName), FALSE)
+
+        r->beginSection("file store: every file listed in name order, with size totals")
+        SQLite::Statement list := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT name, length(payload) FROM files ORDER BY name")) THEN { list := $= }
+        int64 files = 0
+        int64 total = 0
+        SQLite::DBString first := CREATE SQLite::DBString()
+        SQLite::DBString last := CREATE SQLite::DBString()
+        WHILE advance(list) DO {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(list)
+            IF files == 0 THEN { first := row->getText(0) }
+            last := row->getText(0)
+            IF row->getInt64(1) THEN {
+                int64 got = $=
+                total = total + got
+            }
+            files = files + 1
+        }
+        r->expectInt("three files listed", files, 3)
+        r->expectBool("empty.bin sorts first", first->equals(text("empty.bin")), TRUE)
+        r->expectBool("readme.md sorts last", last->equals(text("readme.md")), TRUE)
+        r->expectInt("the listed sizes add up", total, readme.length + logo.length)
+        r->expectInt("and SUM() agrees", count(db, "SELECT SUM(length(payload)) FROM files"), total)
+
+        r->beginSection("file store: a payload read by rowid, whole and in part")
+        binary[] whole := EMPTY
+        IF db->readBlob(text("files"), text("payload"), readmeId) THEN { whole := $= }
+        r->expectBool("readme.md's payload by rowid", sameBytes(whole, readme), TRUE)
+        binary[] signature := EMPTY
+        IF db->readBlob(text("files"), text("payload"), logoId, 1, 3) THEN { signature := $= }
+        binary[] png := [0x50, 0x4E, 0x47]
+        r->expectBool("bytes 1 to 3 of logo.png spell PNG", sameBytes(signature, png), TRUE)
+        int64 emptyLength = -1
+        IF db->readBlob(text("files"), text("payload"), emptyId) THEN {
+            binary[] none := $=
+            emptyLength = none.length
+        }
+        r->expectInt("empty.bin's payload by rowid", emptyLength, 0)
+
+        r->beginSection("file store: a delete rolled back changes nothing, a delete committed removes")
+        r->expectStatusSuccess("beginTransaction()", db->beginTransaction())
+        r->expectInt("two files match the purge", execRows(db, "DELETE FROM files WHERE mime IS NULL OR mime LIKE 'image/%'"), 2)
+        r->expectInt("one file left inside the transaction", count(db, "SELECT COUNT(*) FROM files"), 1)
+        r->expectStatusSuccess("rollbackTransaction()", db->rollbackTransaction())
+        r->expectInt("all three are back", count(db, "SELECT COUNT(*) FROM files"), 3)
+
+        r->expectStatusSuccess("beginTransaction()", db->beginTransaction())
+        SQLite::Statement remove := CREATE SQLite::Statement()
+        IF db->prepare(text("DELETE FROM files WHERE name = ?1")) THEN { remove := $= }
+        r->expectStatusSuccess("bind 'empty.bin'", remove->bindText(1, text("empty.bin")))
+        r->expectInt("empty.bin deleted", inserted(remove), 1)
+        r->expectStatusSuccess("bind 'logo.png'", remove->bindText(1, text("logo.png")))
+        r->expectInt("logo.png deleted", inserted(remove), 1)
+        r->expectInt("deleting it again changes nothing", inserted(remove), 0)
+        r->expectStatusSuccess("commitTransaction()", db->commitTransaction())
+        r->expectInt("one file left", count(db, "SELECT COUNT(*) FROM files"), 1)
+
+        r->beginSection("file store: the committed state survives a read-only reopen")
+        r->expectStatusSuccess("close()", db->close())
+        r->expectBool("closed", db->isOpen(), FALSE)
+        SQLite::Database reader := CREATE SQLite::Database(path, SQLite::DatabaseMode.READ_ONLY)
+        r->expectStatusSuccess("reopen READ_ONLY", reader->connect())
+        r->expectInt("one file in the file", count(reader, "SELECT COUNT(*) FROM files"), 1)
+        binary[] reread := EMPTY
+        IF reader->readBlob(text("files"), text("payload"), readmeId) THEN { reread := $= }
+        r->expectBool("readme.md's payload survived", sameBytes(reread, readme), TRUE)
+        int64 writeCode = 0
+        IF reader->exec(text("DELETE FROM files")) THEN { }
+        ELSE { writeCode = $ERR_CODE }
+        r->expectInt("a write is SQLITE_READONLY", writeCode, 8)
+        r->expectStatusSuccess("close()", reader->close())
+    }
+
+    METHOD text(REFERENCE String s) RETURNS SQLite::DBString {
+        SQLite::DBString d := s INTO SQLite::DBString
+        RETURN (d)
+    }
+
+    METHOD bytesOf(REFERENCE String s) RETURNS binary[] {
+        binary[] out
+        IF text(s)->toByteBuffer() THEN {
+            ByteBuffer bb := $=
+            REFERENCE binary[] raw =@ bb->data()
+            FOR (int64 i = 0; i < raw.length; i++) { out[out.length] = raw[i] }
+        }
+        RETURN (out)
+    }
+
+    METHOD sameBytes(REFERENCE binary[] a, REFERENCE binary[] b) RETURNS boolean {
+        IF a.length != b.length THEN { RETURN (FALSE) }
+        FOR (int64 i = 0; i < a.length; i++) {
+            IF a[i] != b[i] THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    METHOD runs(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        IF db->exec(text(sql)) THEN { ok = TRUE }
+        RETURN (ok)
+    }
+
+    /// The rows the last statement of `sql` changed, -1 if it failed.
+    METHOD execRows(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS int64 {
+        int64 n = -1
+        IF db->exec(text(sql)) THEN { n = $= }
+        RETURN (n)
+    }
+
+    /// The rows `execute()` changed, -1 if it failed.
+    METHOD inserted(MUTABLE REFERENCE SQLite::Statement stmt) RETURNS int64 {
+        int64 n = -1
+        IF stmt->execute() THEN { n = $= }
+        RETURN (n)
+    }
+
+    METHOD advance(MUTABLE REFERENCE SQLite::Statement stmt) RETURNS boolean {
+        boolean more = FALSE
+        IF stmt->step() THEN { more = $= }
+        RETURN (more)
+    }
+
+    /// The first column of the first row of `sql` as an int64, -1 if there is none.
+    METHOD count(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS int64 {
+        int64 n = -1
+        SQLite::Statement q := CREATE SQLite::Statement()
+        IF db->prepare(text(sql)) THEN { q := $= }
+        IF advance(q) THEN {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+            IF row->getInt64(0) THEN { n = $= }
+        }
+        RETURN (n)
+    }
+}

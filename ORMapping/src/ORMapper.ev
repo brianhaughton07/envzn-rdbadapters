@@ -1,0 +1,101 @@
+// ORMapper.ev — the named brokers (ormapping-design.md §5.1).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// Created once, in `main` or the app's own system object, and passed down: not a singleton,
+/// because a process-wide registry is the global this design avoids. SHARED because every
+/// task reaches it: a CONCURRENT body can't capture a borrow of a broker (E4100), but it
+/// can use the mapper. The brokers live in a chain of nodes it owns, since the kernel has no
+/// container that lends a shared object mutably.
+SHARED CLASS ORMapper IMPLEMENTS Shareable {
+    // The most recently registered broker's node; EMPTY until the first `register()`.
+    PRIVATE BrokerNode head
+    // The broker lent for an unknown name: never opens.
+    PRIVATE ORBroker missing
+    // How many brokers are registered.
+    PRIVATE int32 brokers
+
+    /// Creates a mapper with no brokers.
+    INIT() {
+        .head = EMPTY
+        .missing := CREATE ORBroker()
+        .brokers = 0
+    }
+
+    /// Connects a broker named `name` to the database at `path` and keeps it.
+    ///
+    /// `path` is a file, created if missing, or ":memory:" for an in-memory one. The newest
+    /// broker is first in the chain; names are compared exactly.
+    ///
+    /// Cost:    O(n) in the brokers registered, plus opening the database.
+    /// Fails:   STATUS FAILURE, with nothing registered, for an empty name ("a broker needs a
+    ///          name"), a duplicate one, or the FAILURE of `ORBroker.connect()` (a database
+    ///          that can't be opened or put in WAL mode).
+    MODIFY METHOD register(REFERENCE String name, REFERENCE String path) RETURNS STATUS {
+        IF name->equals("") THEN { RETURN (FAILURE("a broker needs a name")) }
+        IF has(name) THEN { RETURN (FAILURE(("a broker named '$1' is already registered")->format(name))) }
+        BrokerNode node := CREATE BrokerNode(name, path)
+        STATUS connected = node.broker->connect()
+        IF connected IS FAILURE THEN { RETURN (connected) }
+        IF .head IS VALID THEN { node.next := .head }
+        .head := node
+        .brokers = .brokers + 1
+        RETURN (SUCCESS)
+    }
+
+    /// Lends the broker named `name`, or, for an unknown name, the missing broker.
+    ///
+    /// The missing broker never opens (a Session's `open()` reports it). A plain borrow rather
+    /// than a pipe: a Session binds its shared link from it inside its INIT, and only a plain
+    /// return keeps the owner traceable there.
+    ///
+    /// Cost:    O(n) in the brokers registered.
+    /// Fails:   never.
+    MODIFY METHOD brokerFor(REFERENCE String name) RETURNS MUTABLE REFERENCE ORBroker {
+        IF .head IS VALID THEN {
+            MUTABLE REFERENCE BrokerNode cursor =@ .head
+            boolean more = TRUE
+            WHILE more DO {
+                IF cursor.broker->name()->equals(name) THEN {
+                    MUTABLE REFERENCE ORBroker found =@ cursor.broker
+                    RETURN (found)
+                }
+                IF cursor.next IS VALID THEN { cursor =@ cursor.next }
+                ELSE { more = FALSE }
+            }
+        }
+        MUTABLE REFERENCE ORBroker none =@ .missing
+        RETURN (none)
+    }
+
+    /// Whether a broker named `name` is registered.
+    ///
+    /// Cost:    O(n) in the brokers registered.
+    /// Fails:   never.
+    METHOD has(REFERENCE String name) RETURNS boolean {
+        IF .head IS VALID THEN {
+            REFERENCE BrokerNode cursor =@ .head
+            boolean more = TRUE
+            WHILE more DO {
+                IF cursor.broker->name()->equals(name) THEN { RETURN (TRUE) }
+                IF cursor.next IS VALID THEN { cursor =@ cursor.next }
+                ELSE { more = FALSE }
+            }
+        }
+        RETURN (FALSE)
+    }
+
+    /// Returns how many brokers are registered.
+    ///
+    /// Fails:   never.
+    METHOD count() RETURNS int32 { RETURN (.brokers) }
+
+    /// Returns "ORMapper", the Shareable kind name.
+    ///
+    /// Fails:   never.
+    METHOD shareableKind() RETURNS String { RETURN ("ORMapper") }
+}

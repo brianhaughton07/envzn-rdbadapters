@@ -1,0 +1,35 @@
+// OIDFactory.ev — mints UUIDv7 identities (ormapping-design.md §2).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// Stateless: each call reads the clock and draws fresh OS entropy, so nothing is kept
+/// between calls. Two identities minted in the same millisecond needn't sort in creation
+/// order; they are still unique, on their 74 random bits.
+NAMESPACE OIDFactory {
+    /// Mints a fresh identity: an RFC 9562 UUIDv7.
+    ///
+    /// 48 bits of Unix milliseconds, the version (7), 12 random bits, the variant (binary 10),
+    /// then 62 random bits. The result is never null and never session-local while the clock
+    /// reads after 1970.
+    ///
+    /// Fails:   PANIC RandomError when the operating system cannot supply entropy
+    ///          (`SecureRandom`'s INIT).
+    METHOD generateOID() RETURNS ObjectIdentity {
+        DateTime now := CREATE DateTime()
+        SecureRandom random := CREATE SecureRandom()
+        uint128 bits = random->nextUInt128()
+        uint128 ms = NumericUtilities.toUint64(now->getEpochMs())
+        uint128 one = 1
+        uint128 version = 7
+        uint128 variant = 2
+        uint128 randA = (bits RSHIFT 64) BAND 4095
+        uint128 randB = bits BAND ((one LSHIFT 62) - 1)
+        uint128 value = (ms LSHIFT 80) BOR (version LSHIFT 76) BOR (randA LSHIFT 64) BOR (variant LSHIFT 62) BOR randB
+        ObjectIdentity id := CREATE ObjectIdentity(value)
+        RETURN (id)
+    }
+}

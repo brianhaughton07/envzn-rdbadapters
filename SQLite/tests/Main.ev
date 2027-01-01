@@ -1,0 +1,661 @@
+// Main.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// The vendored amalgamation's version, bound straight onto the C API: it is
+// linked into libSQLite, and the test pins it (bumping SQLite updates it).
+FOREIGN BIND sqlite3_libversion() RETURNS String
+
+// SQLiteTest — the SQLite module's test suite, on the shared evTest framework.
+// Lives in SQLite/tests/ per the module layout. Today it proves the Phase 1
+// surface: the vendored amalgamation compiles and links through the module
+// build, and a direct FOREIGN BIND onto the C API returns the pinned version.
+// Phase 2 adds Database: connect, exec, lastInsertRowid, changes, close, CLEANUP.
+// Phase 3+ cases (Statement, SqlRow, Transaction) join here.
+CLASS Main IMPLEMENTS TaskStarter {
+
+    METHOD start() RETURNS STATUS {
+        evTest::TestRunner r := CREATE()
+
+        r->beginSection("amalgamation links and binds directly")
+        String version = ""
+        UNSAFE { version := FOREIGN::sqlite3_libversion() }
+        r->expectString("sqlite3_libversion() is the vendored 3.51.3", version, "3.51.3")
+
+        phase2Database(r)
+        phase2DBString(r)
+        phase6Transactions(r)
+        phase3Statement(r)
+        phase4Rows(r)
+        phase5Blobs(r)
+        FileStore store := CREATE()
+        store->run(r)
+        ColumnMetadata meta := CREATE()
+        meta->run(r)
+        Savepoints sp := CREATE()
+        sp->run(r)
+        BlobHandles blobs := CREATE()
+        blobs->run(r)
+        Backups backups := CREATE()
+        backups->run(r)
+        SharedAccess shared := CREATE()
+        shared->run(r)
+        BlobReads reads := CREATE()
+        reads->run(r)
+        ForeignKeys fks := CREATE()
+        fks->run(r)
+        SchemaAndPlans schema := CREATE()
+        schema->run(r)
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("SQLiteTest had failures"))
+        }
+        printline("SQLiteTest ok")
+        RETURN (SUCCESS)
+    }
+
+    // Phase 2 — Database: open, exec, close (IMPLEMENTATION_PLAN.md).
+    METHOD phase2Database(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("Database connects in memory")
+        SQLite::Database db := CREATE SQLite::Database("" INTO SQLite::DBString, SQLite::DatabaseMode.IN_MEMORY)
+        r->expectBool("not open before connect()", db->isOpen(), FALSE)
+        r->expectStatusSuccess("connect() to :memory:", db->connect())
+        r->expectBool("open after connect()", db->isOpen(), TRUE)
+        r->expectStatusFailure("a second connect() is refused", db->connect())
+
+        r->beginSection("connect() to a missing file is a recoverable FAILURE")
+        SQLite::Database missing := CREATE SQLite::Database("/no/such/dir/x.db" INTO SQLite::DBString, SQLite::DatabaseMode.READ_ONLY)
+        String openWhy = ""
+        STATUS opened = missing->connect()
+        r->expectStatusFailure("connect() to /no/such/dir/x.db fails", opened)
+        MATCH opened {
+            WHEN SUCCESS:              { }
+            WHEN PARTIAL_SUCCESS(msg): { }
+            WHEN FAILURE(msg):         { openWhy := msg }
+        }
+        r->expectBool("the message is sqlite3's", openWhy->contains("unable to open"), TRUE)
+        // The code (SQLITE_CANTOPEN, 14) is not read here: the two-name arm
+        // `WHEN FAILURE(msg, code)` of I.M (a.i) is E2051 in the analyzer today.
+        r->expectBool("still not open", missing->isOpen(), FALSE)
+
+        r->beginSection("exec runs DDL and DML and counts rows")
+        int64 created = -1
+        IF db->exec("CREATE TABLE t (id INTEGER, val TEXT)" INTO SQLite::DBString) THEN { created = $= }
+        r->expectInt("CREATE TABLE changes no rows", created, 0)
+        int64 inserted = -1
+        IF db->exec("INSERT INTO t VALUES (1, 'hello')" INTO SQLite::DBString) THEN { inserted = $= }
+        r->expectInt("INSERT affects one row", inserted, 1)
+        r->expectInt("lastInsertRowid() is 1", db->lastInsertRowid(), 1)
+        int64 updated = -1
+        IF db->exec("UPDATE t SET val = 'world' WHERE id = 1" INTO SQLite::DBString) THEN { updated = $= }
+        r->expectInt("UPDATE affects one row", updated, 1)
+        r->expectInt("changes() is 1", db->changes(), 1)
+
+        r->beginSection("exec runs every statement in one string")
+        int64 both = -1
+        IF db->exec("INSERT INTO t VALUES (2, 'a'); INSERT INTO t VALUES (3, 'b')" INTO SQLite::DBString) THEN { both = $= }
+        r->expectInt("the last statement affected one row", both, 1)
+        r->expectInt("lastInsertRowid() is the second INSERT's", db->lastInsertRowid(), 3)
+        int64 trailing = -1
+        IF db->exec("INSERT INTO t VALUES (4, 'c');  \n  -- done\n" INTO SQLite::DBString) THEN { trailing = $= }
+        r->expectInt("a trailing ; with whitespace and a comment runs once", trailing, 1)
+        r->expectInt("lastInsertRowid() is 4", db->lastInsertRowid(), 4)
+        boolean stopped = FALSE
+        IF db->exec("INSERT INTO t VALUES (5, 'd'); SELEKT x; INSERT INTO t VALUES (6, 'e')" INTO SQLite::DBString) THEN { }
+        ELSE { stopped = TRUE }
+        r->expectBool("a failing statement fails the exec", stopped, TRUE)
+        r->expectInt("the statement before it ran, the one after it did not", db->lastInsertRowid(), 5)
+
+        r->beginSection("malformed SQL is a recoverable FAILURE")
+        String sqlWhy = ""
+        int64 sqlCode = 0
+        IF db->exec("SELEKT nonsense" INTO SQLite::DBString) THEN {
+            r->expectBool("malformed SQL fails", TRUE, FALSE)
+        }
+        ELSE {
+            sqlWhy := $ERR_MESSAGE
+            sqlCode = $ERR_CODE
+        }
+        r->expectBool("the message names the syntax error", sqlWhy->contains("syntax error"), TRUE)
+        r->expectInt("the code is SQLITE_ERROR", sqlCode, 1)
+
+        r->beginSection("close, then exec, is a recoverable FAILURE")
+        r->expectStatusSuccess("close()", db->close())
+        r->expectBool("not open after close()", db->isOpen(), FALSE)
+        r->expectStatusSuccess("a second close() is a no-op", db->close())
+        boolean execAfterClose = TRUE
+        IF db->exec("INSERT INTO t VALUES (4, 'c')" INTO SQLite::DBString) THEN { }
+        ELSE { execAfterClose = FALSE }
+        r->expectBool("exec after close() fails", execAfterClose, FALSE)
+
+        r->beginSection("CLEANUP closes a Database that leaves scope")
+        String file = "/tmp/envzn_sqlite_phase2.db"
+        {
+            SQLite::Database scoped := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE_CREATE)
+            r->expectStatusSuccess("connect() creates the file", scoped->connect())
+            IF scoped->exec("CREATE TABLE IF NOT EXISTS kept (n INTEGER)" INTO SQLite::DBString) THEN { }
+        }
+        SQLite::Database reopened := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE)
+        r->expectStatusSuccess("the file reopens READ_WRITE", reopened->connect())
+        int64 kept = -1
+        IF reopened->exec("INSERT INTO kept VALUES (7)" INTO SQLite::DBString) THEN { kept = $= }
+        r->expectInt("the reopened database writes", kept, 1)
+    }
+
+    // DBString — sqlite3's UTF-8 text, backed by char8[].
+    METHOD phase2DBString(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("DBString holds UTF-8 and converts both ways")
+        SQLite::DBString empty := CREATE SQLite::DBString()
+        r->expectBool("CREATE() is empty", empty->isEmpty(), TRUE)
+        r->expectInt("CREATE() has length 0", empty->length(), 0)
+        SQLite::DBString ascii := "hello" INTO SQLite::DBString
+        r->expectInt("'hello' is 5 bytes", ascii->length(), 5)
+        SQLite::DBString accented := "héllo €" INTO SQLite::DBString
+        r->expectInt("'héllo €' is 10 UTF-8 bytes (é 2, € 3)", accented->length(), 10)
+        String back = ""
+        IF accented->toString() THEN { back := $= }
+        r->expectString("String -> DBString -> String round-trips", back, "héllo €")
+        ByteBuffer bytes := CREATE()
+        IF accented->toByteBuffer() THEN { bytes := $= }
+        r->expectInt("toByteBuffer() has the 10 bytes, no terminator", bytes->length(), 10)
+        SQLite::DBString fromBytes := bytes INTO SQLite::DBString
+        r->expectBool("ByteBuffer -> DBString equals the original", fromBytes->equals(accented), TRUE)
+        SQLite::DBString copy := accented->clone()
+        r->expectBool("clone() equals the original", copy->equals(accented), TRUE)
+        r->expectBool("different text is not equal", ascii->equals(accented), FALSE)
+        binary[] bad := [0xFF, 0xFE]
+        ByteBuffer badBytes := CREATE(bad)
+        SQLite::DBString invalid := badBytes INTO SQLite::DBString
+        boolean decoded = TRUE
+        IF invalid->toString() THEN { }
+        ELSE { decoded = FALSE }
+        r->expectBool("invalid UTF-8 -> String is a FAILURE", decoded, FALSE)
+        SQLite::DBString emoji := "😀" INTO SQLite::DBString
+        r->expectInt("a 4-byte code point is 4 bytes", emoji->length(), 4)
+        String emojiBack = ""
+        IF emoji->toString() THEN { emojiBack := $= }
+        r->expectString("a 4-byte code point round-trips", emojiBack, "😀")
+        r->expectBool("an overlong NUL (C0 80) is refused", decodes([0xC0, 0x80]), FALSE)
+        r->expectBool("a truncated sequence (E2 82) is refused", decodes([0xE2, 0x82]), FALSE)
+        r->expectBool("a surrogate (ED A0 80) is refused", decodes([0xED, 0xA0, 0x80]), FALSE)
+        r->expectBool("past U+10FFFF (F4 90 80 80) is refused", decodes([0xF4, 0x90, 0x80, 0x80]), FALSE)
+        r->expectBool("a bare continuation byte (80) is refused", decodes([0x80]), FALSE)
+        r->expectBool("E2 82 AC (the euro sign) decodes", decodes([0xE2, 0x82, 0xAC]), TRUE)
+
+        r->beginSection("non-ASCII SQL text reaches sqlite3 intact")
+        SQLite::Database db := CREATE SQLite::Database(empty, SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", db->connect())
+        int64 made = -1
+        IF db->exec("CREATE TABLE ü (n TEXT); INSERT INTO ü VALUES ('€')" INTO SQLite::DBString) THEN { made = $= }
+        r->expectInt("a table and value named in non-ASCII text", made, 1)
+    }
+
+    // TRUE when these bytes, as a DBString, decode to a String.
+    METHOD decodes(binary[] raw) RETURNS boolean {
+        ByteBuffer bb := CREATE(raw)
+        SQLite::DBString d := bb INTO SQLite::DBString
+        boolean ok = FALSE
+        IF d->toString() THEN { ok = TRUE }
+        RETURN (ok)
+    }
+
+    // TRUE when `sql` runs; used to probe whether a row is there (a PRIMARY KEY
+    // insert fails exactly when its row already exists).
+    METHOD runs(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        IF db->exec(sql INTO SQLite::DBString) THEN { ok = TRUE }
+        RETURN (ok)
+    }
+
+    // Phase 6 — transactions, on Database (DESIGN.md §3.5).
+    METHOD phase6Transactions(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("beginTransaction / commitTransaction")
+        SQLite::Database db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusFailure("begin before connect() fails", db->beginTransaction())
+        r->expectStatusSuccess("connect()", db->connect())
+        r->expectBool("runs CREATE TABLE", runs(db, "CREATE TABLE k (id INTEGER PRIMARY KEY)"), TRUE)
+        r->expectBool("no transaction open yet", db->inTransaction(), FALSE)
+        r->expectStatusFailure("commit with none open fails", db->commitTransaction())
+        r->expectStatusFailure("rollback with none open fails", db->rollbackTransaction())
+        r->expectStatusSuccess("beginTransaction()", db->beginTransaction())
+        r->expectBool("a transaction is open", db->inTransaction(), TRUE)
+        r->expectStatusFailure("a second begin fails (nesting is V2)", db->beginTransaction())
+        r->expectBool("insert 1", runs(db, "INSERT INTO k VALUES (1)"), TRUE)
+        r->expectBool("insert 2", runs(db, "INSERT INTO k VALUES (2)"), TRUE)
+        r->expectBool("insert 3", runs(db, "INSERT INTO k VALUES (3)"), TRUE)
+        r->expectStatusSuccess("commitTransaction()", db->commitTransaction())
+        r->expectBool("no transaction open after commit", db->inTransaction(), FALSE)
+        r->expectBool("row 1 was committed (re-insert collides)", runs(db, "INSERT INTO k VALUES (1)"), FALSE)
+
+        r->beginSection("beginTransaction / rollbackTransaction")
+        r->expectStatusSuccess("beginTransaction()", db->beginTransaction())
+        r->expectBool("insert 10", runs(db, "INSERT INTO k VALUES (10)"), TRUE)
+        r->expectStatusSuccess("rollbackTransaction()", db->rollbackTransaction())
+        r->expectBool("no transaction open after rollback", db->inTransaction(), FALSE)
+        r->expectBool("row 10 was rolled back (re-insert succeeds)", runs(db, "INSERT INTO k VALUES (10)"), TRUE)
+
+        r->beginSection("a transaction open at close is rolled back")
+        SQLite::DBString file := "/tmp/envzn_sqlite_phase6.db" INTO SQLite::DBString
+        {
+            SQLite::Database scoped := CREATE SQLite::Database(file, SQLite::DatabaseMode.READ_WRITE_CREATE)
+            r->expectStatusSuccess("connect()", scoped->connect())
+            r->expectBool("fresh table", runs(scoped, "DROP TABLE IF EXISTS k; CREATE TABLE k (id INTEGER PRIMARY KEY)"), TRUE)
+            r->expectStatusSuccess("beginTransaction()", scoped->beginTransaction())
+            r->expectBool("insert 7", runs(scoped, "INSERT INTO k VALUES (7)"), TRUE)
+        }
+        SQLite::Database reopened := CREATE SQLite::Database(file, SQLite::DatabaseMode.READ_WRITE)
+        r->expectStatusSuccess("reopen", reopened->connect())
+        r->expectBool("row 7 is gone (re-insert succeeds)", runs(reopened, "INSERT INTO k VALUES (7)"), TRUE)
+    }
+
+    // TRUE when a row of `table` matches `condition` — the Phase 3 stand-in for a
+    // SELECT: the INSERT into `hits` changes one row exactly when the row exists.
+    METHOD exists(MUTABLE REFERENCE SQLite::Database db, REFERENCE String table, REFERENCE String condition) RETURNS boolean {
+        String probe := ("INSERT INTO hits SELECT 1 WHERE EXISTS (SELECT 1 FROM $1 WHERE $2)")->format(table, condition)
+        int64 n = 0
+        IF db->exec(probe INTO SQLite::DBString) THEN { n = $= }
+        RETURN (n == 1)
+    }
+
+    // Phase 3 — Statement: prepare, bind, execute (IMPLEMENTATION_PLAN.md).
+    METHOD phase3Statement(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("prepare, bind text / int64 / float64, execute")
+        SQLite::Database db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", db->connect())
+        r->expectBool("tables", runs(db, "CREATE TABLE hits (n INTEGER); CREATE TABLE p (a TEXT, b INTEGER, c REAL); CREATE TABLE q (first TEXT, second TEXT); CREATE TABLE u (id INTEGER PRIMARY KEY)"), TRUE)
+        SQLite::Statement ins := CREATE SQLite::Statement()
+        IF db->prepare("INSERT INTO p (a, b, c) VALUES (?, ?, ?)" INTO SQLite::DBString) THEN { ins := $= }
+        r->expectInt("three parameters", ins->parameterCount(), 3)
+        r->expectInt("an INSERT has no result columns", ins->columnCount(), 0)
+        r->expectStatusSuccess("bindText(1, 'x')", ins->bindText(1, "x" INTO SQLite::DBString))
+        r->expectStatusSuccess("bindInt64(2, 42)", ins->bindInt64(2, 42))
+        r->expectStatusSuccess("bindFloat64(3, 1.5)", ins->bindFloat64(3, 1.5))
+        int64 first = -1
+        IF ins->execute() THEN { first = $= }
+        r->expectInt("execute() inserts one row", first, 1)
+        r->expectBool("the row holds the bound values", exists(db, "p", "a = 'x' AND b = 42 AND c = 1.5"), TRUE)
+
+        r->beginSection("re-bind and execute again")
+        r->expectStatusSuccess("bindText(1, 'y')", ins->bindText(1, "y" INTO SQLite::DBString))
+        r->expectStatusSuccess("bindInt64(2, 43)", ins->bindInt64(2, 43))
+        r->expectStatusSuccess("bindFloat64(3, 2.5)", ins->bindFloat64(3, 2.5))
+        int64 second = -1
+        IF ins->execute() THEN { second = $= }
+        r->expectInt("a second execute() inserts one row", second, 1)
+        r->expectBool("the second row holds the new values", exists(db, "p", "a = 'y' AND b = 43 AND c = 2.5"), TRUE)
+        r->expectStatusSuccess("bindText(1, 'w') then (1, 'v')", ins->bindText(1, "w" INTO SQLite::DBString))
+        r->expectStatusSuccess("rebind index 1", ins->bindText(1, "v" INTO SQLite::DBString))
+        IF ins->execute() THEN { }
+        r->expectBool("the last bind at an index wins", exists(db, "p", "a = 'v' AND b = 43"), TRUE)
+        r->expectBool("the replaced value was not inserted", exists(db, "p", "a = 'w'"), FALSE)
+
+        r->beginSection("a bound DBString outlives the caller's copy (SQLITE_STATIC)")
+        {
+            SQLite::DBString scoped := "scoped é" INTO SQLite::DBString
+            r->expectStatusSuccess("bindText from a block-local DBString", ins->bindText(1, scoped))
+        }
+        IF ins->execute() THEN { }
+        r->expectBool("the row holds it after the block ended", exists(db, "p", "a = 'scoped é'"), TRUE)
+
+        r->beginSection("bindNull and clearBindings")
+        r->expectStatusSuccess("bindText(1, 'z')", ins->bindText(1, "z" INTO SQLite::DBString))
+        r->expectStatusSuccess("bindNull(2)", ins->bindNull(2))
+        IF ins->execute() THEN { }
+        r->expectBool("b is NULL", exists(db, "p", "a = 'z' AND b IS NULL"), TRUE)
+        r->expectStatusSuccess("clearBindings()", ins->clearBindings())
+        IF ins->execute() THEN { }
+        r->expectBool("every parameter is NULL after clearBindings()", exists(db, "p", "a IS NULL AND b IS NULL AND c IS NULL"), TRUE)
+
+        r->beginSection("parameter indices are 1-based and range-checked")
+        SQLite::Statement pair := CREATE SQLite::Statement()
+        IF db->prepare("INSERT INTO q (first, second) VALUES (?, ?)" INTO SQLite::DBString) THEN { pair := $= }
+        r->expectStatusSuccess("bindText(1, 'one')", pair->bindText(1, "one" INTO SQLite::DBString))
+        r->expectStatusSuccess("bindText(2, 'two')", pair->bindText(2, "two" INTO SQLite::DBString))
+        IF pair->execute() THEN { }
+        r->expectBool("index 1 is the FIRST parameter", exists(db, "q", "first = 'one' AND second = 'two'"), TRUE)
+        r->expectStatusFailure("index 0 is out of range", pair->bindInt64(0, 1))
+        r->expectStatusFailure("index 3 is out of range", pair->bindInt64(3, 1))
+        r->expectStatusFailure("index 99 is out of range", pair->bindText(99, "x" INTO SQLite::DBString))
+
+        r->beginSection("prepare and execute failures are recoverable")
+        String prepWhy = ""
+        IF db->prepare("SELEKT nonsense" INTO SQLite::DBString) THEN {
+            r->expectBool("malformed SQL fails to prepare", TRUE, FALSE)
+        }
+        ELSE { prepWhy := $ERR_MESSAGE }
+        r->expectBool("the message names the syntax error", prepWhy->contains("syntax error"), TRUE)
+        boolean emptyPrepared = TRUE
+        IF db->prepare(CREATE SQLite::DBString()) THEN { }
+        ELSE { emptyPrepared = FALSE }
+        r->expectBool("empty SQL fails to prepare", emptyPrepared, FALSE)
+        SQLite::Database closed := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        boolean closedPrepared = TRUE
+        IF closed->prepare("SELECT 1" INTO SQLite::DBString) THEN { }
+        ELSE { closedPrepared = FALSE }
+        r->expectBool("prepare before connect() fails", closedPrepared, FALSE)
+        SQLite::Statement key := CREATE SQLite::Statement()
+        IF db->prepare("INSERT INTO u VALUES (?)" INTO SQLite::DBString) THEN { key := $= }
+        r->expectStatusSuccess("bindInt64(1, 5)", key->bindInt64(1, 5))
+        int64 once = -1
+        IF key->execute() THEN { once = $= }
+        r->expectInt("the first insert of id 5 runs", once, 1)
+        String dupWhy = ""
+        IF key->execute() THEN {
+            r->expectBool("a duplicate PRIMARY KEY fails", TRUE, FALSE)
+        }
+        ELSE { dupWhy := $ERR_MESSAGE }
+        r->expectBool("the message names the constraint", dupWhy->contains("UNIQUE constraint failed"), TRUE)
+        r->expectStatusSuccess("bindInt64(1, 6)", key->bindInt64(1, 6))
+        int64 after = -1
+        IF key->execute() THEN { after = $= }
+        r->expectInt("the statement runs again after a failure", after, 1)
+    }
+
+    // TRUE when the statement steps onto a row; FALSE at the end or on a FAILURE.
+    METHOD phase5Blobs(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("bindBlob stores bytes, and getBlob reads them back exactly")
+        SQLite::Database db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", db->connect())
+        r->expectBool("files", runs(db, "CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT, payload BLOB)"), TRUE)
+        binary[] every = CREATE(256)
+        FOR (int64 i = 0; i < 256; i++) {
+            IF i AS binary THEN {
+                binary got = $RETURNED
+                every[every.length] = got
+            }
+        }
+        binary[] noise = CREATE(1024)
+        uint32 seed = 0x2545F491
+        FOR (int64 i = 0; i < 1024; i++) {
+            seed = (seed &* 1664525) &+ 1013904223
+            IF (seed RSHIFT 24) AS binary THEN {
+                binary got2 = $RETURNED
+                noise[noise.length] = got2
+            }
+        }
+        r->expectInt("the test blob holds all 256 byte values", every.length, 256)
+        r->expectInt("byte 255 is 0xFF", every[255] INTO int64, 0xFF)
+        r->expectInt("the noise blob is 1 KB", noise.length, 1024)
+        int64 distinct = 0
+        FOR (int64 i = 1; i < noise.length; i++) {
+            IF noise[i] != noise[i - 1] THEN { distinct = distinct + 1 }
+        }
+        r->expectBool("the noise varies", distinct > 900, TRUE)
+        binary[] nothing := EMPTY
+        binary[] callers := [0x01, 0x02, 0x03]
+
+        SQLite::Statement ins := CREATE SQLite::Statement()
+        IF db->prepare(text("INSERT INTO files (id, name, payload) VALUES (?1, ?2, ?3)")) THEN { ins := $= }
+        r->expectStatusSuccess("bindBlob of every byte value", ins->bindBlob(3, every))
+        r->expectStatusSuccess("bindText(2)", ins->bindText(2, text("every")))
+        r->expectStatusSuccess("bindInt64(1)", ins->bindInt64(1, 1))
+        r->expectBool("row 1 stored", inserts(ins), TRUE)
+        r->expectStatusSuccess("bindBlob of 1 KB of noise", ins->bindBlob(3, noise))
+        r->expectStatusSuccess("bindInt64(1)", ins->bindInt64(1, 2))
+        r->expectBool("row 2 stored", inserts(ins), TRUE)
+        r->expectStatusSuccess("bindBlob of a zero-length array", ins->bindBlob(3, nothing))
+        r->expectStatusSuccess("bindInt64(1)", ins->bindInt64(1, 3))
+        r->expectBool("row 3 stored", inserts(ins), TRUE)
+        r->expectStatusSuccess("bindNull(3)", ins->bindNull(3))
+        r->expectStatusSuccess("bindInt64(1)", ins->bindInt64(1, 4))
+        r->expectBool("row 4 stored", inserts(ins), TRUE)
+        r->expectStatusSuccess("bindBlob of the caller's array", ins->bindBlob(3, callers))
+        callers[0] = 0x09
+        r->expectStatusSuccess("bindInt64(1)", ins->bindInt64(1, 5))
+        r->expectBool("row 5 stored after the caller changed its array", inserts(ins), TRUE)
+        r->expectStatusFailure("bindBlob(0) is out of range", ins->bindBlob(0, every))
+        r->expectStatusFailure("bindBlob(4) is out of range", ins->bindBlob(4, every))
+
+        SQLite::Statement sel := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT id, name, payload FROM files ORDER BY id")) THEN { sel := $= }
+        r->expectBool("step() onto row 1", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectBool("all 256 byte values, in order", sameBytes(row->getBlob(2), every), TRUE)
+            r->expectBool("getBlob('payload') reads the same", sameBytes(row->getBlob(text("payload")), every), TRUE)
+            r->expectInt("a text column reads as its UTF-8 bytes", row->getBlob(1).length, 5)
+            r->expectInt("no such column reads as zero-length", row->getBlob(9).length, 0)
+        }
+        r->expectBool("step() onto row 2", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectBool("1 KB of noise, byte for byte", sameBytes(row->getBlob(2), noise), TRUE)
+        }
+        r->expectBool("step() onto row 3", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectBool("an empty blob is not NULL", row->isNull(2), FALSE)
+            r->expectInt("an empty blob reads as zero-length", row->getBlob(2).length, 0)
+        }
+        r->expectBool("step() onto row 4", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectBool("a NULL blob is NULL", row->isNull(2), TRUE)
+            r->expectInt("a NULL blob reads as zero-length", row->getBlob(2).length, 0)
+        }
+        r->expectBool("step() onto row 5", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            binary[] kept := [0x01, 0x02, 0x03]
+            r->expectBool("the bound copy, not the caller's later change", sameBytes(row->getBlob(2), kept), TRUE)
+        }
+
+        r->beginSection("readBlob reads a blob by rowid, whole or in part")
+        binary[] whole := EMPTY
+        IF db->readBlob(text("files"), text("payload"), 1) THEN { whole := $= }
+        r->expectBool("the whole blob of row 1", sameBytes(whole, every), TRUE)
+        binary[] part := EMPTY
+        IF db->readBlob(text("files"), text("payload"), 1, 16, 4) THEN { part := $= }
+        binary[] expected := [0x10, 0x11, 0x12, 0x13]
+        r->expectBool("4 bytes from offset 16", sameBytes(part, expected), TRUE)
+        binary[] big := EMPTY
+        IF db->readBlob(text("files"), text("payload"), 2) THEN { big := $= }
+        r->expectBool("the whole 1 KB of row 2", sameBytes(big, noise), TRUE)
+        int64 emptyLength = -1
+        IF db->readBlob(text("files"), text("payload"), 3) THEN {
+            binary[] none := $=
+            emptyLength = none.length
+        }
+        r->expectInt("an empty blob reads as zero-length", emptyLength, 0)
+        r->expectInt("a range past the end is SQLITE_RANGE", blobCode(db, "files", 1, 250, 10), 25)
+        r->expectInt("a negative offset is SQLITE_RANGE", blobCode(db, "files", 1, -1, 2), 25)
+        r->expectBool("a NULL value is a FAILURE", blobCode(db, "files", 4, 0, 0) != 0, TRUE)
+        r->expectBool("no such row is a FAILURE", blobCode(db, "files", 99, 0, 0) != 0, TRUE)
+        r->expectBool("no such table is a FAILURE", blobCode(db, "nope", 1, 0, 0) != 0, TRUE)
+        SQLite::Database closed := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectInt("a database never connected is SQLITE_MISUSE", blobCode(closed, "files", 1, 0, 0), 21)
+    }
+
+    METHOD sameBytes(REFERENCE binary[] a, REFERENCE binary[] b) RETURNS boolean {
+        IF a.length != b.length THEN { RETURN (FALSE) }
+        FOR (int64 i = 0; i < a.length; i++) {
+            IF a[i] != b[i] THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    METHOD inserts(MUTABLE REFERENCE SQLite::Statement stmt) RETURNS boolean {
+        boolean done = FALSE
+        IF stmt->execute() THEN { done = TRUE }
+        RETURN (done)
+    }
+
+    /// The result code of a ranged readBlob of `table`.payload, 0 when it succeeds.
+    METHOD blobCode(REFERENCE SQLite::Database db, REFERENCE String table, int64 rowid, int32 offset, int32 length) RETURNS int64 {
+        int64 code = 0
+        IF db->readBlob(text(table), text("payload"), rowid, offset, length) THEN { }
+        ELSE { code = $ERR_CODE }
+        RETURN (code)
+    }
+
+    METHOD advance(MUTABLE REFERENCE SQLite::Statement stmt) RETURNS boolean {
+        boolean more = FALSE
+        IF stmt->step() THEN { more = $= }
+        RETURN (more)
+    }
+
+    METHOD text(REFERENCE String s) RETURNS SQLite::DBString {
+        SQLite::DBString d := s INTO SQLite::DBString
+        RETURN (d)
+    }
+
+    // Phase 4 — step and SqlRow, the View over a Statement's current row.
+    METHOD phase4Rows(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("step streams every row; SqlRow reads by index and by name")
+        SQLite::Database db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", db->connect())
+        r->expectBool("people", runs(db, "CREATE TABLE people (id INTEGER, name TEXT, score REAL, note TEXT); INSERT INTO people VALUES (1, 'Ann', 9.5, 'first'); INSERT INTO people VALUES (2, 'Zoë', NULL, NULL); INSERT INTO people VALUES (3, '', 7.25, 'x')"), TRUE)
+        SQLite::Statement sel := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT id, name, score, note FROM people ORDER BY id")) THEN { sel := $= }
+        r->expectInt("four result columns", sel->columnCount(), 4)
+        r->expectBool("columnName(1) is 'name'", sel->columnName(1)->equals(text("name")), TRUE)
+        r->expectInt("columnIndex('score') is 2", sel->columnIndex(text("score")), 2)
+        r->expectInt("columnIndex of an unknown name is -1", sel->columnIndex(text("nope")), -1)
+        r->expectBool("no current row before step()", sel->hasCurrentRow(), FALSE)
+
+        r->expectBool("step() finds row 1", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectInt("the row has 4 columns", row->length(), 4)
+            int64 id = -1
+            IF row->getInt64(0) THEN { id = $= }
+            r->expectInt("getInt64(0)", id, 1)
+            int64 byName = -1
+            IF row->getInt64(text("id")) THEN { byName = $= }
+            r->expectInt("getInt64('id')", byName, 1)
+            r->expectBool("getText(1) is 'Ann'", row->getText(1)->equals(text("Ann")), TRUE)
+            r->expectBool("getText('note') is 'first'", row->getText(text("note"))->equals(text("first")), TRUE)
+            float64 score = 0.0
+            IF row->getFloat64(text("score")) THEN { score = $= }
+            r->expectFloat("getFloat64('score')", score, 9.5, 0.0)
+            r->expectBool("a number column reads as sqlite3's text", row->getText(0)->equals(text("1")), TRUE)
+            r->expectBool("isNull(3) is FALSE", row->isNull(3), FALSE)
+        }
+
+        r->beginSection("SQL NULL and non-ASCII text")
+        r->expectBool("step() finds row 2", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectBool("getText(1) is 'Zoë', UTF-8 intact", row->getText(1)->equals(text("Zoë")), TRUE)
+            r->expectInt("'Zoë' is 4 bytes", row->getText(1)->length(), 4)
+            r->expectBool("isNull('note')", row->isNull(text("note")), TRUE)
+            SQLite::DBString note := row->getText(text("note"))
+            r->expectBool("a NULL text column is EMPTY", note IS VALID, FALSE)
+            boolean scoreRead = TRUE
+            IF row->getFloat64(2) THEN { }
+            ELSE { scoreRead = FALSE }
+            r->expectBool("getFloat64 of a NULL column is a FAILURE", scoreRead, FALSE)
+        }
+        r->expectBool("step() finds row 3", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            SQLite::DBString empty := row->getText(1)
+            r->expectBool("an empty string is not NULL", empty IS VALID, TRUE)
+            r->expectInt("an empty string has length 0", empty->length(), 0)
+            boolean outOfRange = TRUE
+            IF row->getInt64(9) THEN { }
+            ELSE { outOfRange = FALSE }
+            r->expectBool("column 9 is out of range: FAILURE", outOfRange, FALSE)
+            boolean unknownName = TRUE
+            IF row->getInt64(text("nope")) THEN { }
+            ELSE { unknownName = FALSE }
+            r->expectBool("an unknown column name: FAILURE", unknownName, FALSE)
+            r->expectBool("getText of no such column is EMPTY", row->getText(9) IS VALID, FALSE)
+        }
+
+        r->beginSection("the end of the result, and reading with no current row")
+        boolean ended = TRUE
+        boolean endFailed = FALSE
+        IF sel->step() THEN {
+            boolean got2 = $=
+            ended = NOT got2
+        }
+        ELSE { endFailed = TRUE }
+        r->expectBool("step() past the last row is FALSE", ended, TRUE)
+        r->expectBool("the end is not a FAILURE", endFailed, FALSE)
+        r->expectBool("no current row after the end", sel->hasCurrentRow(), FALSE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            boolean read = TRUE
+            IF row->getInt64(0) THEN { }
+            ELSE { read = FALSE }
+            r->expectBool("getInt64 with no current row is a FAILURE", read, FALSE)
+            r->expectBool("getText with no current row is EMPTY", row->getText(1) IS VALID, FALSE)
+        }
+
+        r->beginSection("reset() streams the same rows again")
+        r->expectStatusSuccess("reset()", sel->reset())
+        int64 rows = 0
+        int64 firstId = -1
+        WHILE advance(sel) DO {
+            {
+                SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+                IF rows == 0 THEN {
+                    IF row->getInt64(0) THEN { firstId = $= }
+                }
+            }
+            rows = rows + 1
+        }
+        r->expectInt("three rows again", rows, 3)
+        r->expectInt("starting from id 1", firstId, 1)
+
+        r->beginSection("a SqlRow made before a step is refused, never stale")
+        r->expectStatusSuccess("reset()", sel->reset())
+        r->expectBool("step() onto row 1", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectBool("the row is current", row->isCurrent(), TRUE)
+            // Across the module seam E6087 does not yet refuse this step; the
+            // generation check is what keeps the row from showing row 2's data.
+            r->expectBool("step() onto row 2 under a live row", advance(sel), TRUE)
+            r->expectBool("the row is no longer current", row->isCurrent(), FALSE)
+            boolean staleRead = TRUE
+            IF row->getInt64(0) THEN { }
+            ELSE { staleRead = FALSE }
+            r->expectBool("getInt64 on a stale row is a FAILURE", staleRead, FALSE)
+            r->expectBool("getText on a stale row is EMPTY", row->getText(1) IS VALID, FALSE)
+        }
+
+        r->beginSection("text with an embedded NUL reads whole")
+        SQLite::Statement nul := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT CAST(x'610062' AS TEXT)")) THEN { nul := $= }
+        r->expectBool("step() finds the row", advance(nul), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(nul)
+            SQLite::DBString read := row->getText(0)
+            r->expectInt("'a', NUL, 'b' is 3 bytes", read->length(), 3)
+            binary[] got
+            IF read->toByteBuffer() THEN {
+                ByteBuffer bb := $=
+                REFERENCE binary[] raw =@ bb->data()
+                FOR (int64 i = 0; i < raw.length; i++) { got[got.length] = raw[i] }
+            }
+            r->expectInt("byte 0 is 'a'", got[0] INTO int64, 0x61)
+            r->expectInt("byte 1 is NUL", got[1] INTO int64, 0x00)
+            r->expectInt("byte 2 is 'b', past the NUL", got[2] INTO int64, 0x62)
+        }
+
+        r->beginSection("a bound SELECT, and a FAILURE raised during step")
+        SQLite::Statement one := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT name FROM people WHERE id = ?")) THEN { one := $= }
+        r->expectStatusSuccess("bindInt64(1, 2)", one->bindInt64(1, 2))
+        r->expectBool("step() finds id 2", advance(one), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(one)
+            r->expectBool("its name is 'Zoë'", row->getText(0)->equals(text("Zoë")), TRUE)
+        }
+        SQLite::Statement bad := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT abs(-9223372036854775808)")) THEN { bad := $= }
+        String stepWhy = ""
+        IF bad->step() THEN {
+            r->expectBool("an integer overflow fails the step", TRUE, FALSE)
+        }
+        ELSE { stepWhy := $ERR_MESSAGE }
+        r->expectBool("the message names the overflow", stepWhy->contains("integer overflow"), TRUE)
+    }
+}

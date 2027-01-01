@@ -1,0 +1,16 @@
+// SavepointError.ev — a savepoint name used wrongly (ormapping-design.md §5.4).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// A programming error with a savepoint's name: a name already used in the transaction,
+/// a rollback to a name that doesn't exist, or to one on another level.
+CLASS SavepointError EXTENDS Error {
+    /// Creates the error carrying `message`, naming the savepoint and the misuse.
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

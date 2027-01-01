@@ -1,0 +1,39 @@
+// TypeMap.ev — a .def type's Envzn field type and SQLite column type (ormapping-design.md §1.1).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+NAMESPACE TypeMap {
+    /// Returns the Rep's field type for the .def type t.
+    ///
+    /// A `date` is held as milliseconds since the epoch; its entity accessors take and give a
+    /// `DateTime`.
+    ///
+    /// Returns: "" when t is not a .def type.
+    /// Fails:   never.
+    METHOD evType(REFERENCE String t) RETURNS String {
+        IF t->equals("string") OR t->equals("wstring") OR t->equals("text") THEN { RETURN ("String") }
+        IF t->equals("int") THEN { RETURN ("int32") }
+        IF t->equals("long") OR t->equals("date") THEN { RETURN ("int64") }
+        IF t->equals("double") THEN { RETURN ("float64") }
+        IF t->equals("boolean") THEN { RETURN ("boolean") }
+        IF t->equals("oidval") THEN { RETURN ("ORMapping::ObjectIdentity") }
+        IF t->equals("binary") OR t->equals("blob") THEN { RETURN ("binary[]") }
+        RETURN ("")
+    }
+
+    /// Returns the SQLite column type for the .def type t: TEXT, INTEGER, REAL or BLOB.
+    ///
+    /// Returns: "" when t is not a .def type.
+    /// Fails:   never.
+    METHOD sqliteType(REFERENCE String t) RETURNS String {
+        IF t->equals("string") OR t->equals("wstring") OR t->equals("text") THEN { RETURN ("TEXT") }
+        IF t->equals("int") OR t->equals("long") OR t->equals("date") OR t->equals("boolean") THEN { RETURN ("INTEGER") }
+        IF t->equals("double") THEN { RETURN ("REAL") }
+        IF t->equals("oidval") OR t->equals("binary") OR t->equals("blob") THEN { RETURN ("BLOB") }
+        RETURN ("")
+    }
+}

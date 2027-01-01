@@ -1,0 +1,16 @@
+{
+  "name": "SQLiteTest",
+  "version": "1.0.0",
+  "target": "executable",
+  "entrypoint": "SQLiteTest::Main::start",
+  "allows-foreign": true,
+  "foreign": {
+    "headers": [
+      "sqlite3.h"
+    ]
+  },
+  "dependencies": [
+    { "name": "SQLite", "path": "../" },
+    { "name": "evTest", "path": "../../evTest" }
+  ]
+}

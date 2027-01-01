@@ -1,0 +1,73 @@
+// Diagnostics.ev — the errors found, reported at the .def line in CES form (ormapping-design.md §9.2).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+/// A model error must never surface as a compile error in code the developer didn't write, so
+/// every one is reported here, at its .def line and column, with a remedy:
+///     Flight.def:4:31: error ORG203: FlightPlan has no .def
+///       remedy: …
+CLASS Diagnostics {
+    // Every error, in the order it was found.
+    PRIVATE Array[Diagnostic] all
+
+    /// Creates an empty list: no errors.
+    INIT() { .all := CREATE Array[Diagnostic]() }
+
+    /// Records an error at file's line and column, copying each of its texts.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD add(REFERENCE String file, int32 line, int32 column, REFERENCE String code, REFERENCE String message, REFERENCE String remedy) {
+        Diagnostic d := CREATE Diagnostic()
+        d.file := DUPLICATE file
+        d.line = line
+        d.column = column
+        d.code := DUPLICATE code
+        d.message := DUPLICATE message
+        d.remedy := DUPLICATE remedy
+        IF .all->append(d) IS FAILURE THEN { UNREACHABLE! }
+    }
+
+    /// The number of errors recorded.
+    ///
+    /// Fails:   never.
+    METHOD count() RETURNS int64 { RETURN (.all->size()) }
+    /// Whether any error has been recorded.
+    ///
+    /// Fails:   never.
+    METHOD hasErrors() RETURNS boolean { RETURN (.all->size() > 0) }
+
+    /// Returns the i-th error as "line:column CODE message", for tests.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< count().
+    METHOD summaryAt(int64 i) RETURNS String {
+        REFERENCE Diagnostic d =@ .all[i]
+        RETURN (("$1:s:$2 $3 $4")->format(d.line, d.column, d.code, d.message))
+    }
+
+    /// Returns the i-th error in CES form: "file:line:column: error CODE: message", then the
+    /// remedy on a line of its own, indented "  remedy: ".
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< count().
+    METHOD renderAt(int64 i) RETURNS String {
+        REFERENCE Diagnostic d =@ .all[i]
+        RETURN (("$1:s:$2:s:$3:s: error $4:s: $5\n  remedy: $6")->format(d.file, d.line, d.column, d.code, d.message, d.remedy))
+    }
+
+    /// Returns every error in CES form, in the order found, one after another.
+    ///
+    /// Returns: the renderAt texts joined by newlines, with none at the end; "" when there are
+    ///          none.
+    /// Fails:   never.
+    METHOD render() RETURNS String {
+        DynamicString text := CREATE DynamicString()
+        FOR (int64 i = 0; i < .all->size(); i++) {
+            IF i > 0 THEN { IF text->append("\n") IS FAILURE THEN { UNREACHABLE! } }
+            IF text->append(renderAt(i)) IS FAILURE THEN { UNREACHABLE! }
+        }
+        RETURN (text->toString())
+    }
+}

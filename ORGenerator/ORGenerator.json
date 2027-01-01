@@ -1,0 +1,12 @@
+{
+  "name": "ORGenerator",
+  "version": "0.0.1+3",
+  "target": "executable",
+  "entrypoint": {
+    "start": "ORGenerator::Main::start",
+    "options": {
+      "folder": { "type": "String", "positional": true, "help": "the module folder: reads definitions/*.def, writes src-generated/" }
+    }
+  },
+  "dependencies": []
+}

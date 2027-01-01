@@ -1,0 +1,51 @@
+// OIDFactoryTests.ev — R1: minting UUIDv7 identities.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS OIDFactoryTests {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("R1 OIDFactory: one identity")
+        DateTime before := CREATE DateTime()
+        ORMapping::ObjectIdentity id := ORMapping::OIDFactory.generateOID()
+        DateTime after := CREATE DateTime()
+        r->expectBool("not null", id->isNull(), FALSE)
+        r->expectInt("version nibble is 7", NumericUtilities.toInt64(NumericUtilities.truncateToUint64((id.oid RSHIFT 76) BAND 15)), 7)
+        r->expectInt("variant bits are 10", NumericUtilities.toInt64(NumericUtilities.truncateToUint64((id.oid RSHIFT 62) BAND 3)), 2)
+        r->expectBool("timestamp not before the call", id->timestampMs() >= before->getEpochMs(), TRUE)
+        r->expectBool("timestamp not after the call", id->timestampMs() <= after->getEpochMs(), TRUE)
+
+        r->beginSection("R1 OIDFactory: 10,000 identities")
+        ORMapping::OIDKeyedDictionary[TestRep] seen := CREATE ORMapping::OIDKeyedDictionary[TestRep]()
+        int32 nulls = 0
+        int32 duplicates = 0
+        int32 badVersion = 0
+        FOR (int32 i = 0; i < 10000; i++) {
+            ORMapping::ObjectIdentity next := ORMapping::OIDFactory.generateOID()
+            IF next->isNull() THEN { nulls = nulls + 1 }
+            IF ((next.oid RSHIFT 76) BAND 15) != 7 THEN { badVersion = badVersion + 1 }
+            TestRep rep := CREATE TestRep(next, "x")
+            IF seen->add(next, rep) IS FAILURE THEN { duplicates = duplicates + 1 }
+        }
+        r->expectInt("none is null", nulls, 0)
+        r->expectInt("every one is version 7", badVersion, 0)
+        r->expectInt("no duplicate among 10,000", duplicates, 0)
+        r->expectInt("all 10,000 kept", seen->size(), 10000)
+
+        r->beginSection("R1 OIDFactory: order across milliseconds")
+        ORMapping::ObjectIdentity first := ORMapping::OIDFactory.generateOID()
+        ORMapping::ObjectIdentity later := ORMapping::OIDFactory.generateOID()
+        int32 spins = 0
+        WHILE (later->timestampMs() <= first->timestampMs()) AND (spins < 10000000) DO {
+            later := ORMapping::OIDFactory.generateOID()
+            spins = spins + 1
+        }
+        r->expectBool("a later millisecond was reached", later->timestampMs() > first->timestampMs(), TRUE)
+        r->expectBool("an identity from a later millisecond sorts after", first->isLessThan(later), TRUE)
+    }
+}

@@ -1,0 +1,39 @@
+// Validator.ev — the type checks (ormapping-design.md §9.2, kept to a minimum: Brian, 2026-11-17).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+/// Checks each attribute's type against the type map (§1.1), and that only a type taking a
+/// length has one. Nothing else: the names a .def mentions (a relationship's class, a PARENT)
+/// aren't checked, and ORGenerator writes exactly what the .def says. A typo there is the
+/// developer's to find, in the generated code.
+NAMESPACE Validator {
+    /// Checks every attribute of every class in m, adding each error to d.
+    ///
+    /// ORG201 for a type that is not a .def type; ORG202 for a length on a type that takes none.
+    ///
+    /// Returns: SUCCESS when no error was found.
+    /// Fails:   STATUS FAILURE when it found an error (each one is in `d`).
+    METHOD validate(REFERENCE Model m, MUTABLE REFERENCE Diagnostics d) RETURNS STATUS {
+        int64 before = d->count()
+        FOR (int64 ci = 0; ci < m->size(); ci++) {
+            REFERENCE ClassDef c =@ m->at(ci)
+            FOR (int64 i = 0; i < c->attributeCount(); i++) {
+                REFERENCE AttributeDef a =@ c->attributeAt(i)
+                IF NOT Types.isKnown(a.typeName) THEN {
+                    d->add(c.file, a.line, a.typeColumn, "ORG201", ("'$1' is not a .def type")->format(a.typeName), "the types are string, wstring, text, int, long, double, boolean, date, oidval, binary and blob")
+                }
+                ELSE {
+                    IF (a.length > 0) AND (NOT Types.takesLength(a.typeName)) THEN {
+                        d->add(c.file, a.line, a.typeColumn, "ORG202", ("'$1' takes no length")->format(a.typeName), "only string, wstring and binary take a [len]; remove it")
+                    }
+                }
+            }
+        }
+        IF d->count() > before THEN { RETURN (FAILURE(("$1 errors in the definitions")->format(d->count() - before))) }
+        RETURN (SUCCESS)
+    }
+}

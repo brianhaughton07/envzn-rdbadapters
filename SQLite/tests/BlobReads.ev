@@ -1,0 +1,188 @@
+// BlobReads.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// V2 Phase 6 — SqlRow->readBlob(column, into): a column's bytes copied into the
+// front of the caller's buffer, with their count. The buffer grows to fit and
+// is never cleared or shrunk, so one buffer reused across rows reads with no
+// allocation (the redesign of the zero-copy view; X13 measured why). Every
+// read is checked byte for byte against getBlob over its first `count` bytes.
+CLASS BlobReads {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("V2 readBlob: the bytes, into the caller's buffer")
+        SQLite::Database db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", db->connect())
+        r->expectBool("the rows", runs(db, "CREATE TABLE b (id INTEGER PRIMARY KEY, data BLOB, note TEXT, n INTEGER); INSERT INTO b VALUES (1, x'0A0B0C', 'héllo', 42); INSERT INTO b VALUES (2, x'', NULL, NULL); INSERT INTO b VALUES (3, NULL, '', 0); INSERT INTO b VALUES (4, zeroblob(1048576), 'big', 1); INSERT INTO b VALUES (5, x'00FF0000FF', 'a' || char(0) || 'b', -7)"), TRUE)
+        SQLite::Statement sel := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT id, data, note, n FROM b ORDER BY id")) THEN { sel := $= }
+        binary[] buf
+        r->expectInt("a fresh buffer is empty", buf.length, 0)
+
+        r->expectBool("row 1", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectInt("readBlob(1) is 3 bytes", countOf(row, 1, buf), 3)
+            r->expectInt("and into.length is the count", buf.length, 3)
+            binary[] want := row->getBlob(1)
+            r->expectBool("the same bytes getBlob reads", samePrefix(buf, 3, want), TRUE)
+            r->expectInt("readBlob('data') by name", countByName(row, "data", buf), 3)
+            r->expectBool("by name, the same bytes", samePrefix(buf, 3, want), TRUE)
+            r->expectInt("a TEXT column reads as its UTF-8 bytes", countOf(row, 2, buf), 6)
+            r->expectInt("the buffer grew to 6", buf.length, 6)
+            r->expectBool("é is two bytes", (buf[1] == 0xC3) AND (buf[2] == 0xA9), TRUE)
+            r->expectInt("an INTEGER column reads as sqlite3's text of it", countOf(row, 3, buf), 2)
+            r->expectBool("'42' is the first 2 bytes", (buf[0] == 0x34) AND (buf[1] == 0x32), TRUE)
+            r->expectInt("the buffer is not shrunk", buf.length, 6)
+            r->expectBool("bytes past the count are left from the last read", buf[5] == 0x6F, TRUE)
+        }
+
+        r->expectBool("row 2", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            binary[] full := [0x01, 0x02, 0x03, 0x04]
+            r->expectInt("an empty blob is 0 bytes", countOf(row, 1, full), 0)
+            r->expectInt("and leaves the buffer as it was", full.length, 4)
+            r->expectBool("contents too", full[3] == 0x04, TRUE)
+            r->expectBool("it is not NULL", row->isNull(1), FALSE)
+            r->expectInt("a NULL text column is 0 bytes", countOf(row, 2, buf), 0)
+        }
+
+        r->expectBool("row 3", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectInt("SQL NULL is 0 bytes", countOf(row, 1, buf), 0)
+            r->expectBool("and isNull tells it from empty", row->isNull(1), TRUE)
+        }
+
+        r->beginSection("V2 readBlob: one buffer reused, grown only when outgrown")
+        r->expectBool("row 4", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectInt("a 1 MB blob", countOf(row, 1, buf), 1048576)
+            r->expectInt("into.length is 1 MB", buf.length, 1048576)
+            r->expectBool("the capacity grew to hold it", buf.capacity >= 1048576, TRUE)
+            r->expectBool("all zero, as zeroblob made it", allZero(buf), TRUE)
+            r->expectBool("the same bytes getBlob reads", samePrefix(buf, 1048576, row->getBlob(1)), TRUE)
+        }
+        int64 grown = buf.capacity
+        r->expectBool("row 5", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectInt("then a 5-byte blob", countOf(row, 1, buf), 5)
+            r->expectInt("into.length stays 1 MB", buf.length, 1048576)
+            r->expectInt("the capacity is kept, not reallocated", buf.capacity, grown)
+            binary[] want := [0x00, 0xFF, 0x00, 0x00, 0xFF]
+            r->expectBool("embedded NULs read whole", samePrefix(buf, 5, want), TRUE)
+            r->expectInt("a text with an embedded NUL is 3 bytes", countOf(row, 2, buf), 3)
+            r->expectBool("its middle byte is NUL", buf[1] == 0x00, TRUE)
+        }
+        r->expectStatusSuccess("reset()", sel->reset())
+        r->expectBool("row 1 again", advance(sel), TRUE)
+        r->expectBool("row 2 again", advance(sel), TRUE)
+        r->expectBool("row 3 again", advance(sel), TRUE)
+        r->expectBool("row 4 again", advance(sel), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectInt("the 1 MB blob again", countOf(row, 1, buf), 1048576)
+            r->expectInt("still in the same capacity", buf.capacity, grown)
+        }
+
+        r->beginSection("V2 readBlob: refusals leave the buffer untouched")
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectString("column 9 is out of range", readMessage(row, 9, buf), "column 9 is out of range (0..3)")
+            r->expectInt("and the buffer is untouched", buf.length, 1048576)
+            r->expectInt("readBlob(-1) is refused", countOf(row, -1, buf), -1)
+            r->expectInt("an unknown name is refused", countByName(row, "nosuch", buf), -1)
+            r->expectInt("a good read after a refusal", countOf(row, 1, buf), 1048576)
+            r->expectBool("step() on", advance(sel), TRUE)
+            r->expectString("a stale row is refused", readMessage(row, 1, buf), "the row is stale: its Statement has stepped or reset since the SqlRow was made")
+            r->expectInt("and the buffer is untouched", buf.length, 1048576)
+            r->expectInt("by name too", countByName(row, "data", buf), -1)
+        }
+        r->expectBool("the end", advance(sel), FALSE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(sel)
+            r->expectString("no current row is refused", readMessage(row, 1, buf), "there is no current row: step() has not found one")
+        }
+
+        r->beginSection("V2 readBlob: 200 random blobs, read through one buffer, match getBlob")
+        r->expectBool("200 random blobs up to 64 KB", runs(db, "CREATE TABLE r (data BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO r SELECT randomblob(abs(random()) % 65536) FROM n"), TRUE)
+        SQLite::Statement rand := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT data, length(data) FROM r")) THEN { rand := $= }
+        binary[] reused
+        int64 rows = 0
+        int64 matches = 0
+        WHILE advance(rand) DO {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(rand)
+            int64 want = -1
+            IF row->getInt64(1) THEN { want = $= }
+            int64 got = countOf(row, 0, reused)
+            IF (got == want) AND samePrefix(reused, got, row->getBlob(0)) THEN { matches = matches + 1 }
+            rows = rows + 1
+        }
+        r->expectInt("200 rows read", rows, 200)
+        r->expectInt("every one matches its length and getBlob's bytes", matches, 200)
+        r->expectBool("the buffer is as long as the longest blob, no longer", reused.length < 65536, TRUE)
+        r->expectBool("and grew no further than doubling allows", reused.capacity <= 131072, TRUE)
+        r->expectStatusSuccess("close()", db->close())
+    }
+
+    METHOD countOf(REFERENCE SQLite::SqlRow row, int32 index, MUTABLE REFERENCE binary[] into) RETURNS int64 {
+        int64 n = -1
+        IF row->readBlob(index, into) THEN { n = $= }
+        RETURN (n)
+    }
+
+    METHOD countByName(REFERENCE SQLite::SqlRow row, REFERENCE String name, MUTABLE REFERENCE binary[] into) RETURNS int64 {
+        int64 n = -1
+        IF row->readBlob(text(name), into) THEN { n = $= }
+        RETURN (n)
+    }
+
+    METHOD readMessage(REFERENCE SQLite::SqlRow row, int32 index, MUTABLE REFERENCE binary[] into) RETURNS String {
+        String why = ""
+        IF row->readBlob(index, into) THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    METHOD allZero(REFERENCE binary[] a) RETURNS boolean {
+        FOR (int64 i = 0; i < a.length; i++) {
+            IF a[i] != 0x00 THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    /// The first `n` bytes of `buf` are exactly `want`.
+    METHOD samePrefix(REFERENCE binary[] buf, int64 n, REFERENCE binary[] want) RETURNS boolean {
+        IF (want.length != n) OR (buf.length < n) THEN { RETURN (FALSE) }
+        FOR (int64 i = 0; i < n; i++) {
+            IF buf[i] != want[i] THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    METHOD advance(MUTABLE REFERENCE SQLite::Statement stmt) RETURNS boolean {
+        boolean more = FALSE
+        IF stmt->step() THEN { more = $= }
+        RETURN (more)
+    }
+
+    METHOD text(REFERENCE String s) RETURNS SQLite::DBString {
+        SQLite::DBString d := s INTO SQLite::DBString
+        RETURN (d)
+    }
+
+    METHOD runs(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        IF db->exec(text(sql)) THEN { ok = TRUE }
+        RETURN (ok)
+    }
+}

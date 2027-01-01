@@ -1,0 +1,583 @@
+// Emitter.ev — writes the .ev files for one .def (ormapping-design.md §1.2, §3.3).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+/// For a class Name: NameRep (its row), NameMap (its SQL: the table, load, get / all / find),
+/// NameEntity (its accessors, each taking the transaction) and Name (the class the developer
+/// uses). Columns come in .def order, attributes first, then the ONE links; each MANY link is
+/// a junction table Name_<link>. Exactly what the .def says is written: a name it mentions is
+/// never checked.
+NAMESPACE Emitter {
+    /// Returns the ORMapping version the generated files name in their header.
+    ///
+    /// Fails:   never.
+    METHOD version() RETURNS String { RETURN ("0.0.0") }
+
+    // ── NameRep ──
+
+    /// Returns the text of NameRep.ev: the row as a ManagedRep.
+    ///
+    /// Its fields, INIT, getters and setters (each setter marking its column dirty), copyRep,
+    /// validate (REQUIRED text and MANDATORY links), resolveLinks, and the INSERT, UPDATE and
+    /// DELETE SQL with their binds; and, when the class has a MANY link, the junction rows.
+    ///
+    /// Expects: c has passed the Validator; nothing here checks a type.
+    /// Fails:   never.
+    METHOD rep(REFERENCE ClassDef c, REFERENCE String module) RETURNS String {
+        Out o := CREATE Out()
+        begin(o, c, module, "Rep.ev")
+        o->add(Templates.repOpen())
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            o->set("f", a.name)
+            o->set("ev", TypeMap.evType(a.typeName))
+            IF a.typeName->equals("date") THEN { o->add(Templates.repFieldDate()) } ELSE { o->add(Templates.repField()) }
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            o->set("f", rel.name)
+            o->set("T", rel.target)
+            IF rel.isMany THEN { o->add(Templates.repFieldMany()) } ELSE { o->add(Templates.repFieldLink()) }
+        }
+        // a relationship's column index follows the attributes: ONE links, then MANY links
+        o->set("n", ("$1")->format(c->attributeCount() + c->relationshipCount()))
+        o->add(Templates.repInitOpen())
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            o->set("f", a.name)
+            String k := kindOf(a.typeName)
+            IF k->equals("text") THEN { o->add(Templates.initText()) }
+            IF k->equals("bool") THEN { o->add(Templates.initBool()) }
+            IF k->equals("int") OR k->equals("long") OR k->equals("date") THEN { o->add(Templates.initZero()) }
+            IF k->equals("double") THEN { o->add(Templates.initFloat()) }
+            IF k->equals("bytes") THEN { o->add(Templates.initBytes()) }
+            IF k->equals("oid") THEN { o->add(Templates.initOid()) }
+        }
+        FOR (int64 pass = 0; pass < 2; pass++) {
+            FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+                REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+                o->set("f", rel.name)
+                IF (pass == 0) AND (NOT rel.isMany) THEN { o->add(Templates.initOid()) }
+                IF (pass == 1) AND (rel.isMany) THEN { o->add(Templates.initMany()) }
+            }
+        }
+        o->add(Templates.close4())
+        // getters
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            o->set("f", a.name)
+            o->set("ev", TypeMap.evType(a.typeName))
+            IF kindOf(a.typeName)->equals("bytes") THEN { o->add(Templates.repGetCopy()) } ELSE { o->add(Templates.repGet()) }
+        }
+        FOR (int64 pass = 0; pass < 2; pass++) {
+            FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+                REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+                o->set("f", rel.name)
+                IF (pass == 0) AND (NOT rel.isMany) THEN {
+                    o->set("ev", "ORMapping::ObjectIdentity")
+                    o->add(Templates.repGet())
+                }
+                IF (pass == 1) AND (rel.isMany) THEN {
+                    o->set("ev", "uint128[]")
+                    o->add(Templates.repGetCopy())
+                }
+            }
+        }
+        o->add(Templates.newline())
+        // setters
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            setColumn(o, a.name, i)
+            o->set("ev", TypeMap.evType(a.typeName))
+            String k := kindOf(a.typeName)
+            IF k->equals("text") OR k->equals("bytes") THEN { o->add(Templates.repSetRef()) } ELSE { o->add(Templates.repSetValue()) }
+        }
+        FOR (int64 pass = 0; pass < 2; pass++) {
+            FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+                REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+                setColumn(o, rel.name, columnOf(c, i))
+                o->set("T", rel.target)
+                IF (pass == 0) AND (NOT rel.isMany) THEN {
+                    o->set("ev", "ORMapping::ObjectIdentity")
+                    o->add(Templates.repSetValue())
+                }
+                IF (pass == 1) AND (rel.isMany) THEN { o->add(Templates.repMany()) }
+            }
+        }
+        o->add(Templates.repTypeName())
+        // copyRep
+        o->add(Templates.copyOpen())
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            setColumn(o, a.name, i)
+            IF kindOf(a.typeName)->equals("oid") THEN { o->add(Templates.copyOid()) } ELSE { o->add(Templates.copyField()) }
+        }
+        FOR (int64 pass = 0; pass < 2; pass++) {
+            FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+                REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+                setColumn(o, rel.name, columnOf(c, i))
+                IF (pass == 0) AND (NOT rel.isMany) THEN { o->add(Templates.copyOid()) }
+                IF (pass == 1) AND (rel.isMany) THEN { o->add(Templates.copyMany()) }
+            }
+        }
+        o->add(Templates.copyClose())
+        // validate
+        o->add(Templates.validateOpen())
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            o->set("f", a.name)
+            IF (a.required) AND (kindOf(a.typeName)->equals("text")) THEN { o->add(Templates.validateText()) }
+        }
+        FOR (int64 pass = 0; pass < 2; pass++) {
+            FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+                REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+                o->set("f", rel.name)
+                o->set("T", rel.target)
+                IF (pass == 0) AND (NOT rel.isMany) AND (rel.mandatory) THEN { o->add(Templates.validateLink()) }
+                IF (pass == 1) AND (rel.isMany) AND (rel.mandatory) THEN { o->add(Templates.validateMany()) }
+            }
+        }
+        o->add(Templates.validateClose())
+        // resolveLinks
+        o->add(Templates.resolveOpen())
+        FOR (int64 pass = 0; pass < 2; pass++) {
+            FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+                REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+                o->set("f", rel.name)
+                IF (pass == 0) AND (NOT rel.isMany) THEN { o->add(Templates.resolveLink()) }
+                IF (pass == 1) AND (rel.isMany) THEN { o->add(Templates.resolveMany()) }
+            }
+        }
+        o->add(Templates.resolveClose())
+        // INSERT
+        o->set("cols", columnList(c, ", $1"))
+        o->set("marks", columnList(c, ", ?"))
+        o->add(Templates.insertSql())
+        o->add(Templates.bindInsertOpen())
+        o->set("in", "        ")
+        int64 at = 3
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            o->set("f", a.name)
+            o->set("at", ("$1")->format(at))
+            bindFor(o, kindOf(a.typeName))
+            at = at + 1
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF NOT rel.isMany THEN {
+                o->set("f", rel.name)
+                o->set("at", ("$1")->format(at))
+                bindFor(o, "oid")
+                at = at + 1
+            }
+        }
+        o->add(Templates.bindClose())
+        // UPDATE
+        o->add(Templates.updateOpen())
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            setColumn(o, a.name, i)
+            o->add(Templates.updateCol())
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF NOT rel.isMany THEN {
+                setColumn(o, rel.name, columnOf(c, i))
+                o->add(Templates.updateCol())
+            }
+        }
+        o->add(Templates.updateClose())
+        o->add(Templates.bindUpdateOpen())
+        o->set("in", "            ")
+        o->set("at", "ormAt")
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            setColumn(o, a.name, i)
+            o->add(Templates.bindUpdateIf())
+            bindFor(o, kindOf(a.typeName))
+            o->add(Templates.bindUpdateStep())
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF NOT rel.isMany THEN {
+                setColumn(o, rel.name, columnOf(c, i))
+                o->add(Templates.bindUpdateIf())
+                bindFor(o, "oid")
+                o->add(Templates.bindUpdateStep())
+            }
+        }
+        o->add(Templates.bindUpdateClose())
+        o->add(Templates.delete())
+        // the junction rows
+        IF manyCount(c) > 0 THEN {
+            o->add(Templates.extraCountOpen())
+            eachMany(o, c, "count")
+            o->add(Templates.extraCountClose())
+            eachMany(o, c, "sql")
+            o->add(Templates.extraSqlClose())
+            eachMany(o, c, "bind")
+            o->add(Templates.bindExtraClose())
+        }
+        o->add(Templates.classClose())
+        RETURN (o->toString())
+    }
+
+    // ── NameMap ──
+
+    /// Returns the text of NameMap.ev: the class's SQL.
+    ///
+    /// createTable (the table, its indexes, an index on each ONE link, and a junction table
+    /// per MANY link), load (a row into a new Rep), and get / all / find.
+    ///
+    /// Expects: c has passed the Validator; nothing here checks a type.
+    /// Fails:   never.
+    METHOD map(REFERENCE ClassDef c, REFERENCE String module) RETURNS String {
+        Out o := CREATE Out()
+        begin(o, c, module, "Map.ev")
+        DynamicString ddl := CREATE DynamicString("oidval BLOB NOT NULL, version INTEGER NOT NULL")
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            o->set("f", a.name)
+            o->set("sql", TypeMap.sqliteType(a.typeName))
+            IF a.required THEN { o->set("nn", " NOT NULL") } ELSE { o->set("nn", "") }
+            IF ddl->append((", $1")->format(o->fill(Templates.ddlCol()))) IS FAILURE THEN { UNREACHABLE! }
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF NOT rel.isMany THEN {
+                o->set("f", rel.name)
+                o->set("T", rel.target)
+                IF rel.mandatory THEN { o->set("nn", " NOT NULL") } ELSE { o->set("nn", "") }
+                IF ddl->append((", $1")->format(o->fill(Templates.ddlLink()))) IS FAILURE THEN { UNREACHABLE! }
+            }
+        }
+        IF ddl->append((", CONSTRAINT $1_pk PRIMARY KEY (oidval)")->format(c.name)) IS FAILURE THEN { UNREACHABLE! }
+        o->set("ddl", ddl->toString())
+        o->add(Templates.mapOpen())
+        FOR (int64 i = 0; i < c->indexCount(); i++) {
+            REFERENCE IndexDef x =@ c->indexAt(i)
+            o->set("f", x.column)
+            IF x.unique THEN { o->set("U", "UNIQUE ") } ELSE { o->set("U", "") }
+            o->add(Templates.index())
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF NOT rel.isMany THEN {
+                o->set("f", rel.name)
+                o->add(Templates.fkIndex())
+            }
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF rel.isMany THEN {
+                o->set("J", ("$1_$2")->format(c.name, rel.name))
+                o->set("T", rel.target)
+                o->add(Templates.junction())
+            }
+        }
+        o->add(Templates.createClose())
+        o->set("cols", columnList(c, ", $1"))
+        o->add(Templates.loadOpen())
+        int64 col = 1
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            setColumn(o, a.name, i)
+            o->set("c", ("$1")->format(col))
+            String k := kindOf(a.typeName)
+            IF k->equals("text") THEN { o->add(Templates.readText()) }
+            IF k->equals("bool") THEN { o->add(Templates.readBool()) }
+            IF k->equals("long") OR k->equals("date") THEN { o->add(Templates.readInt64()) }
+            IF k->equals("int") THEN { o->add(Templates.readInt32()) }
+            IF k->equals("double") THEN { o->add(Templates.readFloat()) }
+            IF k->equals("bytes") THEN { o->add(Templates.readBytes()) }
+            IF k->equals("oid") THEN { o->add(Templates.readOid()) }
+            col = col + 1
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF NOT rel.isMany THEN {
+                setColumn(o, rel.name, columnOf(c, i))
+                o->set("c", ("$1")->format(col))
+                o->add(Templates.readOid())
+                col = col + 1
+            }
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF rel.isMany THEN {
+                setColumn(o, rel.name, columnOf(c, i))
+                o->set("J", ("$1_$2")->format(c.name, rel.name))
+                o->add(Templates.readMany())
+            }
+        }
+        o->add(Templates.loadClose())
+        o->add(Templates.queries())
+        RETURN (o->toString())
+    }
+
+    // ── NameEntity ──
+
+    /// Returns the text of NameEntity.ev: the class's accessors.
+    ///
+    /// For each attribute a getter and setter taking the transaction, and a transient pair
+    /// without one; for each ONE link a getter, a has-, a setter and, unless MANDATORY, a
+    /// clear-; for each MANY link a getter and addTo- / removeFrom-; then delete, which
+    /// deletes the PROPAGATE-DELETE links too (ONE links first, then MANY, in .def order).
+    ///
+    /// Expects: c has passed the Validator; nothing here checks a type.
+    /// Fails:   never.
+    METHOD entity(REFERENCE ClassDef c, REFERENCE String module) RETURNS String {
+        Out o := CREATE Out()
+        begin(o, c, module, "Entity.ev")
+        o->add(Templates.entityOpen())
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            setColumn(o, a.name, i)
+            o->add(Templates.section())
+            String k := kindOf(a.typeName)
+            String et := entityType(k)
+            o->set("rt", et)
+            IF k->equals("date") THEN { o->set("expr", o->fill(Templates.exprDate())) }
+            ELSE {
+                IF k->equals("text") OR k->equals("bytes") THEN { o->set("expr", o->fill(Templates.exprCopy())) }
+                ELSE { o->set("expr", o->fill(Templates.exprValue())) }
+            }
+            IF k->equals("date") THEN { o->set("body", o->fill(Templates.bodySetDate())) } ELSE { o->set("body", o->fill(Templates.bodySet())) }
+            String param = ""
+            IF k->equals("text") OR k->equals("date") OR k->equals("bytes") THEN { param := ("REFERENCE $1 v")->format(et) } ELSE { param := ("$1 v")->format(et) }
+            o->set("m", a.name)
+            o->add(Templates.getter())
+            o->set("m", ("set$1")->format(capitalized(a.name)))
+            o->set("params", (", $1")->format(param))
+            o->add(Templates.setter())
+            o->set("m", a.name)
+            o->add(Templates.tgetter())
+            o->set("m", ("set$1")->format(capitalized(a.name)))
+            o->set("params", param)
+            o->add(Templates.tsetter())
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF NOT rel.isMany THEN {
+                setColumn(o, rel.name, columnOf(c, i))
+                o->set("T", rel.target)
+                o->add(Templates.sectionLink())
+                o->set("m", rel.name)
+                o->set("rt", rel.target)
+                o->set("expr", o->fill(Templates.exprLink()))
+                o->add(Templates.getter())
+                o->set("m", ("has$1")->format(capitalized(rel.name)))
+                o->set("rt", "boolean")
+                o->set("expr", o->fill(Templates.exprHas()))
+                o->add(Templates.getter())
+                o->add(Templates.linkSetter())
+                IF NOT rel.mandatory THEN {
+                    o->set("m", ("clear$1")->format(capitalized(rel.name)))
+                    o->set("params", "")
+                    o->set("body", o->fill(Templates.bodyClear()))
+                    o->add(Templates.setter())
+                }
+            }
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF rel.isMany THEN {
+                setColumn(o, rel.name, columnOf(c, i))
+                o->set("T", rel.target)
+                o->add(Templates.sectionMany())
+                o->set("m", rel.name)
+                o->set("rt", ("Array[$1]")->format(rel.target))
+                o->set("expr", o->fill(Templates.exprMany()))
+                o->add(Templates.getter())
+                o->set("verb", "addTo")
+                o->add(Templates.manyChange())
+                o->set("verb", "removeFrom")
+                o->add(Templates.manyChange())
+            }
+        }
+        // delete, with PROPAGATE-DELETE: ONE links first, then MANY, in .def order
+        DynamicString pd := CREATE DynamicString()
+        FOR (int64 pass = 0; pass < 2; pass++) {
+            FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+                REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+                IF (rel.propagate) AND (rel.isMany == (pass == 1)) THEN {
+                    IF pd->length() == 0 THEN { IF pd->append(" and, through PROPAGATE-DELETE, ") IS FAILURE THEN { UNREACHABLE! } }
+                    ELSE { IF pd->append(", ") IS FAILURE THEN { UNREACHABLE! } }
+                    IF pd->append(rel.name) IS FAILURE THEN { UNREACHABLE! }
+                }
+            }
+        }
+        o->set("pd", pd->toString())
+        o->add(Templates.deleteOpen())
+        FOR (int64 pass = 0; pass < 2; pass++) {
+            FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+                REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+                IF (rel.propagate) AND (rel.isMany == (pass == 1)) THEN {
+                    o->set("f", rel.name)
+                    o->set("T", rel.target)
+                    IF rel.isMany THEN { o->add(Templates.deleteMany()) } ELSE { o->add(Templates.deleteLink()) }
+                }
+            }
+        }
+        o->add(Templates.deleteClose())
+        RETURN (o->toString())
+    }
+
+    // ── Name, the class the developer uses ──
+
+    /// Returns the text of Name.ev: the class the developer uses, a NameEntity with its INITs,
+    /// a clone, and equality and order by identity.
+    ///
+    /// Fails:   never.
+    METHOD defaultClass(REFERENCE ClassDef c, REFERENCE String module) RETURNS String {
+        Out o := CREATE Out()
+        begin(o, c, module, ".ev")
+        o->add(Templates.defaultClass())
+        RETURN (o->toString())
+    }
+
+    // ── helpers ──
+
+    /// Sets the slots every file shares (File, Name, Table, Module, Version) and adds the
+    /// header; suffix completes the file's name after the class's.
+    ///
+    /// Fails:   never.
+    METHOD begin(MUTABLE REFERENCE Out o, REFERENCE ClassDef c, REFERENCE String module, REFERENCE String suffix) {
+        o->set("File", ("$1$2")->format(c.name, suffix))
+        o->set("Name", c.name)
+        o->set("Table", c.name)
+        o->set("Module", module)
+        o->set("Version", version())
+        o->add(Templates.header())
+    }
+
+    /// Sets the slots for one column: f (its name), F (capitalized) and i (its dirty-mark index).
+    ///
+    /// Fails:   never.
+    METHOD setColumn(MUTABLE REFERENCE Out o, REFERENCE String name, int64 index) {
+        o->set("f", name)
+        o->set("F", capitalized(name))
+        o->set("i", ("$1")->format(index))
+    }
+
+    /// Returns relationship `rel`'s dirty-mark index: after the attributes, ONE links then MANY
+    /// links.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when rel is outside 0 ..< c->relationshipCount().
+    METHOD columnOf(REFERENCE ClassDef c, int64 rel) RETURNS int64 {
+        REFERENCE RelationshipDef target =@ c->relationshipAt(rel)
+        int64 at = c->attributeCount()
+        FOR (int64 pass = 0; pass < 2; pass++) {
+            FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+                REFERENCE RelationshipDef r =@ c->relationshipAt(i)
+                IF r.isMany == (pass == 1) THEN {
+                    IF i == rel THEN { RETURN (at) }
+                    at = at + 1
+                }
+            }
+        }
+        RETURN (at)
+    }
+
+    /// Returns the attributes then the ONE links, each written through `pattern` ($1 = the
+    /// name), run together.
+    ///
+    /// Fails:   never.
+    METHOD columnList(REFERENCE ClassDef c, REFERENCE String pattern) RETURNS String {
+        DynamicString s := CREATE DynamicString()
+        FOR (int64 i = 0; i < c->attributeCount(); i++) {
+            REFERENCE AttributeDef a =@ c->attributeAt(i)
+            IF s->append(pattern->format(a.name)) IS FAILURE THEN { UNREACHABLE! }
+        }
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF NOT rel.isMany THEN { IF s->append(pattern->format(rel.name)) IS FAILURE THEN { UNREACHABLE! } }
+        }
+        RETURN (s->toString())
+    }
+
+    /// The number of MANY relationships.
+    ///
+    /// Fails:   never.
+    METHOD manyCount(REFERENCE ClassDef c) RETURNS int64 {
+        int64 n = 0
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF rel.isMany THEN { n = n + 1 }
+        }
+        RETURN (n)
+    }
+
+    /// Adds, for each MANY link in .def order, its part of the junction-row methods: part is
+    /// "count", "sql" or "bind".
+    ///
+    /// Returns: nothing added for any other part.
+    /// Fails:   never.
+    METHOD eachMany(MUTABLE REFERENCE Out o, REFERENCE ClassDef c, REFERENCE String part) {
+        FOR (int64 i = 0; i < c->relationshipCount(); i++) {
+            REFERENCE RelationshipDef rel =@ c->relationshipAt(i)
+            IF rel.isMany THEN {
+                setColumn(o, rel.name, columnOf(c, i))
+                o->set("J", ("$1_$2")->format(c.name, rel.name))
+                IF part->equals("count") THEN { o->add(Templates.extraCountMany()) }
+                IF part->equals("sql") THEN { o->add(Templates.extraSqlMany()) }
+                IF part->equals("bind") THEN { o->add(Templates.bindExtraMany()) }
+            }
+        }
+    }
+
+    /// Adds the statement that binds the current column, for a column of the given kind.
+    ///
+    /// Returns: nothing added for a kind kindOf never gives.
+    /// Fails:   never.
+    METHOD bindFor(MUTABLE REFERENCE Out o, REFERENCE String kind) {
+        IF kind->equals("text") THEN { o->add(Templates.bindText()) }
+        IF kind->equals("bool") THEN { o->add(Templates.bindBool()) }
+        IF kind->equals("int") OR kind->equals("long") OR kind->equals("date") THEN { o->add(Templates.bindInt()) }
+        IF kind->equals("double") THEN { o->add(Templates.bindFloat()) }
+        IF kind->equals("bytes") THEN { o->add(Templates.bindBytes()) }
+        IF kind->equals("oid") THEN { o->add(Templates.bindOid()) }
+    }
+
+    /// Returns how a .def type is held and bound: text, int, long, date, bool, double, bytes or
+    /// oid.
+    ///
+    /// Returns: a copy of defType for any type it does not rename, known or not.
+    /// Fails:   never.
+    METHOD kindOf(REFERENCE String defType) RETURNS String {
+        IF defType->equals("string") OR defType->equals("wstring") OR defType->equals("text") THEN { RETURN ("text") }
+        IF defType->equals("boolean") THEN { RETURN ("bool") }
+        IF defType->equals("binary") OR defType->equals("blob") THEN { RETURN ("bytes") }
+        IF defType->equals("oidval") THEN { RETURN ("oid") }
+        RETURN (DUPLICATE defType)       // int, long, date, double
+    }
+
+    /// Returns the type an entity's accessor takes and gives (a date is a DateTime there).
+    ///
+    /// Returns: ORMapping::ObjectIdentity for oid, and for any kind it does not name.
+    /// Fails:   never.
+    METHOD entityType(REFERENCE String kind) RETURNS String {
+        IF kind->equals("text") THEN { RETURN ("String") }
+        IF kind->equals("int") THEN { RETURN ("int32") }
+        IF kind->equals("long") THEN { RETURN ("int64") }
+        IF kind->equals("date") THEN { RETURN ("DateTime") }
+        IF kind->equals("bool") THEN { RETURN ("boolean") }
+        IF kind->equals("double") THEN { RETURN ("float64") }
+        IF kind->equals("bytes") THEN { RETURN ("binary[]") }
+        RETURN ("ORMapping::ObjectIdentity")
+    }
+
+    /// Returns name with its first letter in upper case (ASCII only); "" for "".
+    ///
+    /// Fails:   never.
+    METHOD capitalized(REFERENCE String name) RETURNS String {
+        IF name->length() == 0 THEN { RETURN ("") }
+        String first := name->substring(0, 1)
+        RETURN (("$1$2")->format(first->toUpper(), name->substring(1, name->length() - 1)))
+    }
+}

@@ -1,0 +1,117 @@
+// BrokerTests.ev — R2: the ORBroker.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS BrokerTests {
+    INIT() { }
+
+    METHOD removeFiles(REFERENCE String base) {
+        Path db := CREATE Path(base)
+        Path wal := CREATE Path(("$1-wal")->format(base))
+        Path shm := CREATE Path(("$1-shm")->format(base))
+        IF db->exists() THEN { IF db->remove() IS FAILURE THEN { printline("could not remove the test database") } }
+        IF wal->exists() THEN { IF wal->remove() IS FAILURE THEN { printline("could not remove its -wal") } }
+        IF shm->exists() THEN { IF shm->remove() IS FAILURE THEN { printline("could not remove its -shm") } }
+    }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        Probe p := CREATE Probe()
+
+        r->beginSection("R2 ORBroker: in memory")
+        ORMapping::ORBroker mem := CREATE ORMapping::ORBroker("mem", ":memory:")
+        r->expectBool("not open before connect()", mem->isOpen(), FALSE)
+        r->expectStatusSuccess("connect()", mem->connect())
+        r->expectBool("open", mem->isOpen(), TRUE)
+        r->expectString("its name", mem->name(), "mem")
+        r->expectBool("an in-memory database has no WAL", mem->usesWAL(), FALSE)
+        r->expectInt("no statements yet", mem->statementCount(), 0)
+        r->expectStatusSuccess("exec CREATE TABLE", mem->exec("CREATE TABLE t (v INTEGER)"))
+        r->expectStatusSuccess("exec INSERT", mem->exec("INSERT INTO t VALUES (1), (2), (3)"))
+        r->expectInt("two statements counted", mem->statementCount(), 2)
+        r->expectInt("the rows are there", p->count(mem, "SELECT count(*) FROM t"), 3)
+        STATUS bad = mem->exec("INSERT INTO nowhere VALUES (1)")
+        r->expectStatusFailure("bad SQL is a FAILURE", bad)
+        r->expectString("carrying sqlite3's message", p->messageOf(bad), "no such table: nowhere")
+        r->expectInt("foreign keys are enforced", p->count(mem, "PRAGMA foreign_keys"), 1)
+        r->expectStatusSuccess("a second connect() is harmless", mem->connect())
+
+        r->beginSection("R2 ORBroker: the lock")
+        r->expectInt("depth 0 outside a transaction", mem->transactionDepth(), 0)
+        SQLite::Statement q := CREATE SQLite::Statement()
+        String refused = ""
+        IF mem->prepare("SELECT 1") THEN { } ELSE { refused := $ERR_MESSAGE }
+        r->expectString("prepare() without the lock", refused, "MISUSE: prepare() needs the broker's lock; acquire() it first")
+        mem->acquire()
+        r->expectInt("acquire(): depth 1", mem->transactionDepth(), 1)
+        mem->acquire()
+        r->expectInt("acquire() again: depth 2", mem->transactionDepth(), 2)
+        boolean prepared = FALSE
+        IF mem->prepare("SELECT 1") THEN { prepared = TRUE }
+        r->expectBool("prepare() with the lock", prepared, TRUE)
+        r->expectStatusSuccess("exec() while holding it re-enters", mem->exec("INSERT INTO t VALUES (4)"))
+        mem->release()
+        mem->release()
+        r->expectInt("released: depth 0", mem->transactionDepth(), 0)
+
+        r->beginSection("R2 ORBroker: a file database")
+        String path = "/tmp/ormapping_r2_test.db"
+        removeFiles(path)
+        {
+            ORMapping::ORBroker file := CREATE ORMapping::ORBroker("file", path)
+            r->expectStatusSuccess("connect() creates it", file->connect())
+            r->expectBool("WAL on a file database", file->usesWAL(), TRUE)
+            r->expectString("as sqlite3 reports it", p->text(file, "PRAGMA journal_mode"), "wal")
+            r->expectInt("foreign keys enforced", p->count(file, "PRAGMA foreign_keys"), 1)
+            r->expectStatusSuccess("write", file->exec("CREATE TABLE kept (v INTEGER); INSERT INTO kept VALUES (42)"))
+        }
+        {
+            ORMapping::ORBroker again := CREATE ORMapping::ORBroker("again", path)
+            r->expectStatusSuccess("reopen", again->connect())
+            r->expectInt("the data survived the first broker", p->count(again, "SELECT v FROM kept"), 42)
+        }
+        removeFiles(path)
+        ORMapping::ORBroker nowhere := CREATE ORMapping::ORBroker("nowhere", "/no/such/directory/x.db")
+        r->expectStatusFailure("connect() to an impossible path", nowhere->connect())
+        r->expectBool("and it is not open", nowhere->isOpen(), FALSE)
+        r->expectStatusFailure("exec() on a broker that never opened", nowhere->exec("SELECT 1"))
+
+        r->beginSection("R2 ORBroker: the missing broker")
+        ORMapping::ORBroker missing := CREATE ORMapping::ORBroker()
+        r->expectString("no name", missing->name(), "")
+        r->expectBool("not open", missing->isOpen(), FALSE)
+        STATUS m = missing->exec("SELECT 1")
+        r->expectString("exec() says why", p->messageOf(m), "no broker by that name")
+
+        r->beginSection("R2 ORBroker: a transaction excludes other tasks' statements")
+        // Task A repeatedly BEGINs, inserts, and ROLLs BACK, holding the lock throughout.
+        // Task B inserts and keeps rows, one statement at a time. If any of B's inserts
+        // landed inside one of A's transactions, A's rollback would erase it.
+        ORMapping::ORMapper m2 := CREATE ORMapping::ORMapper()
+        r->expectStatusSuccess("register", m2->register("conc", ":memory:"))
+        r->expectStatusSuccess("table", m2->brokerFor("conc")->exec("CREATE TABLE c (who TEXT)"))
+        CONCURRENT {
+            PARALLEL {
+                FOR (int32 i = 0; i < 300; i++) {
+                    m2->brokerFor("conc")->acquire()
+                    IF m2->brokerFor("conc")->exec("BEGIN") IS FAILURE THEN { printline("A: BEGIN failed") }
+                    FOR (int32 j = 0; j < 5; j++) {
+                        IF m2->brokerFor("conc")->exec("INSERT INTO c VALUES ('A')") IS FAILURE THEN { printline("A: insert failed") }
+                    }
+                    IF m2->brokerFor("conc")->exec("ROLLBACK") IS FAILURE THEN { printline("A: ROLLBACK failed") }
+                    m2->brokerFor("conc")->release()
+                }
+            }
+            PARALLEL {
+                FOR (int32 i = 0; i < 1500; i++) {
+                    IF m2->brokerFor("conc")->exec("INSERT INTO c VALUES ('B')") IS FAILURE THEN { printline("B: insert failed") }
+                }
+            }
+        }
+        r->expectInt("every one of B's 1,500 rows survived A's 300 rollbacks", p->count(m2->brokerFor("conc"), "SELECT count(*) FROM c WHERE who = 'B'"), 1500)
+        r->expectInt("none of A's rows did", p->count(m2->brokerFor("conc"), "SELECT count(*) FROM c WHERE who = 'A'"), 0)
+    }
+}

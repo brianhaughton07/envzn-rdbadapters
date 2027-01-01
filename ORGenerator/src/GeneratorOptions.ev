@@ -1,0 +1,15 @@
+// GeneratorOptions.ev — ORGenerator's command line (declared in ORGenerator.json's entrypoint block).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS GeneratorOptions IMPLEMENTS TaskStarterOptions {
+    // The module folder to generate for: the one holding definitions/ and the <name>.json manifest.
+    String folder
+
+    /// Creates the options with the current directory as the folder.
+    INIT() { .folder = "." }
+}

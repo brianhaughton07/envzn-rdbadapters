@@ -1,0 +1,8 @@
+CLASS Aircraft
+REQUIRED ATTRIBUTE string[16] tailnumber
+ATTRIBUTE string[64] make
+ATTRIBUTE string[64] model
+ATTRIBUTE boolean fueled
+RELATIONSHIP ONE Crew crew
+RELATIONSHIP ONE Location location            // where it is now: an origin, a destination, or ENROUTE
+UNIQUE INDEX tailnumber

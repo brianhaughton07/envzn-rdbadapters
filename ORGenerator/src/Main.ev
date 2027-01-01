@@ -1,0 +1,17 @@
+// Main.ev — where ORGenerator starts: `ORGenerator [<folder>]`.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS Main IMPLEMENTS TaskStarterWithOptions OF GeneratorOptions {
+    /// Runs the generator over the folder the command line named.
+    ///
+    /// Returns: Generator.run's STATUS.
+    /// Fails:   STATUS FAILURE whenever Generator.run fails; see it for when.
+    METHOD start(REFERENCE GeneratorOptions options) RETURNS STATUS {
+        RETURN (Generator.run(options.folder))
+    }
+}

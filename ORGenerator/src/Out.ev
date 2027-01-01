@@ -1,0 +1,67 @@
+// Out.ev — one generated file's text, built from Templates with their %Slot% holes filled.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS Out {
+    // The file's text so far.
+    PRIVATE DynamicString text
+    // Each slot, as it appears in a template ("%key%"), in the order first set.
+    PRIVATE String[] keys
+    // Each slot's current value, parallel to keys.
+    PRIVATE String[] values
+
+    /// Creates an empty file with no slots set.
+    INIT() {
+        .text := CREATE DynamicString()
+        .keys := CREATE String[](0)
+        .values := CREATE String[](0)
+    }
+
+    /// From now on, every `%key%` in a template becomes `value`.
+    ///
+    /// Setting a key again replaces its value but keeps its place in the fill order.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD set(REFERENCE String key, REFERENCE String value) {
+        String slot := ("%$1%")->format(key)
+        FOR (int64 i = 0; i < .keys.length; i++) {
+            IF .keys[i]->equals(slot) THEN {
+                .values[i] := DUPLICATE value
+                RETURN
+            }
+        }
+        .keys[.keys.length] := DUPLICATE slot
+        .values[.values.length] := DUPLICATE value
+    }
+
+    /// Returns `template` with every slot filled.
+    ///
+    /// Slots are filled one key at a time, in the order first set, so a value that itself
+    /// holds a later key's `%key%` is filled too. A `%word%` that was never set stays as it is.
+    ///
+    /// Cost:    O(keys × template length).
+    /// Fails:   never.
+    METHOD fill(REFERENCE String template) RETURNS String {
+        DynamicString t := CREATE DynamicString(template)
+        FOR (int64 i = 0; i < .keys.length; i++) {
+            IF t->replace(.keys[i], .values[i]) IS FAILURE THEN { }     // a slot this template lacks
+        }
+        RETURN (t->toString())
+    }
+
+    /// Fills `template` and adds it to the end of the file's text.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD add(REFERENCE String template) {
+        IF .text->append(fill(template)) IS FAILURE THEN { UNREACHABLE! }
+    }
+
+    /// Returns the file's text so far.
+    ///
+    /// Fails:   never.
+    METHOD toString() RETURNS String { RETURN (.text->toString()) }
+}

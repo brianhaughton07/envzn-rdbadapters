@@ -1,0 +1,43 @@
+// RelationshipDef.ev — one `[MANDATORY] RELATIONSHIP ONE|MANY <Class> <name> [PROPAGATE-DELETE]` line.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS RelationshipDef IMPLEMENTS Cloneable {
+    // The relationship's name, as written.
+    String name
+    // The related class's name, as written; never checked.
+    String target
+    // Whether the line said MANY (else ONE).
+    boolean isMany
+    // Whether the line began MANDATORY.
+    boolean mandatory
+    // Whether the line ended [PROPAGATE-DELETE], brackets included.
+    boolean propagate
+    // The 1-based line in the .def file.
+    int32 line
+    // Where the name starts, 1-based.
+    int32 column            // the name's column
+    // The 1-based column where the target class's name starts.
+    int32 targetColumn
+
+    /// Creates an empty ONE relationship, neither mandatory nor propagating, at 0:0.
+    INIT() {
+        .name = ""
+        .target = ""
+        .isMany = FALSE
+        .mandatory = FALSE
+        .propagate = FALSE
+        .line = 0
+        .column = 0
+        .targetColumn = 0
+    }
+
+    /// Returns a deep copy, field by field.
+    ///
+    /// Fails:   never.
+    AUTO METHOD clone() { }
+}

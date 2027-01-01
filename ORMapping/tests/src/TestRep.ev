@@ -1,0 +1,29 @@
+// TestRep.ev — a stand-in Rep for the dictionary tests. Deliberately NOT Cloneable:
+// the dictionary must own its values without copying them.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS TestRep IMPLEMENTS ORMapping::Identified {
+    ORMapping::ObjectIdentity id
+    PRIVATE String name
+    PRIVATE int32 touches
+
+    INIT(ORMapping::ObjectIdentity i, REFERENCE String n) {
+        .id = i
+        .name := DUPLICATE n
+        .touches = 0
+    }
+
+    MODIFY METHOD rename(REFERENCE String n) {
+        .name := DUPLICATE n
+        .touches = .touches + 1
+    }
+
+    METHOD identity() RETURNS ORMapping::ObjectIdentity { RETURN (.id) }
+    METHOD name() RETURNS String { RETURN (.name) }
+    METHOD touchCount() RETURNS int32 { RETURN (.touches) }
+}

@@ -1,0 +1,209 @@
+// SchemaAndPlans.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// V2 — a schema changed after it is loaded, indexes made and dropped, and the
+// plans sqlite3 reports for a query. All of it is plain SQL through exec and
+// prepare: ALTER TABLE (ADD, RENAME, RENAME COLUMN, DROP COLUMN), CREATE and
+// DROP INDEX, and EXPLAIN QUERY PLAN, whose rows a Statement steps like any
+// SELECT's. The plan's text is sqlite3's, so it is matched by its words.
+CLASS SchemaAndPlans {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("V2 schema: ALTER TABLE")
+        SQLite::Database db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", db->connect())
+        r->expectBool("the schema", runs(db, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL); CREATE TABLE sales (item INTEGER REFERENCES items(id), qty INTEGER); INSERT INTO items VALUES (1, 'pen', 1.5), (2, 'ink', 4.0), (3, 'pad', 2.25); INSERT INTO sales VALUES (1, 10), (1, 5), (3, 2)"), TRUE)
+        SQLite::Statement early := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT count(*) FROM items")) THEN { early := $= }
+        r->expectInt("three columns to start", columns(db, "SELECT * FROM items"), 3)
+        r->expectBool("ADD COLUMN with a default", runs(db, "ALTER TABLE items ADD COLUMN status TEXT NOT NULL DEFAULT 'new'"), TRUE)
+        r->expectInt("four columns now", columns(db, "SELECT * FROM items"), 4)
+        r->expectString("an old row reads the default", first(db, "SELECT status FROM items WHERE id = 2"), "new")
+        r->expectBool("a new row can set it", runs(db, "INSERT INTO items (id, name, status) VALUES (4, 'cap', 'old')"), TRUE)
+        r->expectString("and reads it back", first(db, "SELECT status FROM items WHERE id = 4"), "old")
+        r->expectBool("a statement prepared before the change still steps", advance(early), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(early)
+            int64 n = -1
+            IF row->getInt64(0) THEN { n = $= }
+            r->expectInt("and counts the new row", n, 4)
+        }
+        r->expectStatusSuccess("reset() it, so it holds no read lock", early->reset())
+        r->expectString("ADD COLUMN NOT NULL with no default is refused", failure(db, "ALTER TABLE items ADD COLUMN sku TEXT NOT NULL"), "Cannot add a NOT NULL column with default value NULL")
+        r->expectString("adding a column twice is refused", failure(db, "ALTER TABLE items ADD COLUMN status TEXT"), "duplicate column name: status")
+        r->expectBool("RENAME COLUMN", runs(db, "ALTER TABLE items RENAME COLUMN name TO title"), TRUE)
+        r->expectString("the new name reads", first(db, "SELECT title FROM items WHERE id = 1"), "pen")
+        r->expectString("the old name is gone", failure(db, "SELECT name FROM items"), "no such column: name")
+        r->expectBool("RENAME TO", runs(db, "ALTER TABLE items RENAME TO products"), TRUE)
+        r->expectString("the old table name is gone", failure(db, "SELECT * FROM items"), "no such table: items")
+        r->expectInt("the rows came along", count(db, "SELECT count(*) FROM products"), 4)
+        r->expectBool("the child's REFERENCES follows the rename", first(db, "SELECT sql FROM sqlite_schema WHERE name = 'sales'")->contains("REFERENCES \"products\""), TRUE)
+        r->expectString("so the foreign key still holds", failure(db, "INSERT INTO sales VALUES (99, 1)"), "FOREIGN KEY constraint failed")
+        r->expectBool("DROP COLUMN", runs(db, "ALTER TABLE products DROP COLUMN status"), TRUE)
+        r->expectInt("three columns again", columns(db, "SELECT * FROM products"), 3)
+        r->expectString("the dropped column is gone", failure(db, "SELECT status FROM products"), "no such column: status")
+        r->expectBool("dropping the PRIMARY KEY is refused", failure(db, "ALTER TABLE products DROP COLUMN id")->contains("cannot drop PRIMARY KEY column"), TRUE)
+        r->expectBool("the schema text names the new column", first(db, "SELECT sql FROM sqlite_schema WHERE name = 'products'")->contains("title"), TRUE)
+        r->expectString("altering a missing table is refused", failure(db, "ALTER TABLE nosuch ADD COLUMN x"), "no such table: nosuch")
+
+        r->beginSection("V2 schema: indexes")
+        r->expectBool("CREATE INDEX on one column", runs(db, "CREATE INDEX idx_title ON products(title)"), TRUE)
+        r->expectInt("sqlite_schema lists it", count(db, "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'idx_title'"), 1)
+        r->expectString("on its table", first(db, "SELECT tbl_name FROM sqlite_schema WHERE name = 'idx_title'"), "products")
+        r->expectString("creating it again is refused", failure(db, "CREATE INDEX idx_title ON products(title)"), "index idx_title already exists")
+        r->expectBool("IF NOT EXISTS is not", runs(db, "CREATE INDEX IF NOT EXISTS idx_title ON products(title)"), TRUE)
+        r->expectString("an index on a missing column is refused", failure(db, "CREATE INDEX idx_bad ON products(nosuch)"), "no such column: nosuch")
+        r->expectBool("a UNIQUE index", runs(db, "CREATE UNIQUE INDEX idx_price ON products(price)"), TRUE)
+        r->expectString("refuses a duplicate", failure(db, "INSERT INTO products VALUES (5, 'nib', 1.5)"), "UNIQUE constraint failed: products.price")
+        r->expectBool("but allows NULLs", runs(db, "INSERT INTO products VALUES (5, 'nib', NULL); INSERT INTO products VALUES (6, 'cut', NULL)"), TRUE)
+        r->expectString("a UNIQUE index over duplicates is refused", failure(db, "CREATE UNIQUE INDEX idx_dup ON sales(item)"), "UNIQUE constraint failed: sales.item")
+        r->expectBool("an index on a renamed column follows it", runs(db, "ALTER TABLE products RENAME COLUMN title TO label"), TRUE)
+        r->expectBool("its schema text names the new column", first(db, "SELECT sql FROM sqlite_schema WHERE name = 'idx_title'")->contains("label"), TRUE)
+        r->expectBool("DROP COLUMN of an indexed column is refused", failure(db, "ALTER TABLE products DROP COLUMN label")->contains("idx_title"), TRUE)
+
+        r->beginSection("V2 EXPLAIN QUERY PLAN")
+        SQLite::Statement eqp := CREATE SQLite::Statement()
+        IF db->prepare(text("EXPLAIN QUERY PLAN SELECT * FROM products WHERE label = ?1")) THEN { eqp := $= }
+        r->expectInt("a plan has four columns", eqp->columnCount(), 4)
+        r->expectString("id", shown(eqp->columnName(0)), "id")
+        r->expectString("parent", shown(eqp->columnName(1)), "parent")
+        r->expectString("notused", shown(eqp->columnName(2)), "notused")
+        r->expectString("detail", shown(eqp->columnName(3)), "detail")
+        r->expectInt("an unbound parameter is fine: nothing runs", eqp->parameterCount(), 1)
+        r->expectString("an indexed column is searched by its index", plan(db, "EXPLAIN QUERY PLAN SELECT * FROM products WHERE label = 'pen'"), "SEARCH products USING INDEX idx_title (label=?)")
+        r->expectString("the key is searched by rowid", plan(db, "EXPLAIN QUERY PLAN SELECT * FROM products WHERE id = 2"), "SEARCH products USING INTEGER PRIMARY KEY (rowid=?)")
+        r->expectString("an index holding every column read is covering", plan(db, "EXPLAIN QUERY PLAN SELECT label FROM products WHERE label = 'pen'"), "SEARCH products USING COVERING INDEX idx_title (label=?)")
+        r->expectString("an unindexed column is a scan", plan(db, "EXPLAIN QUERY PLAN SELECT * FROM sales WHERE qty = 5"), "SCAN sales")
+        r->expectBool("a join is one row per table", plan(db, "EXPLAIN QUERY PLAN SELECT p.label, s.qty FROM sales s JOIN products p ON p.id = s.item")->contains(" | "), TRUE)
+        r->expectBool("its inner table is searched by key", plan(db, "EXPLAIN QUERY PLAN SELECT p.label, s.qty FROM sales s JOIN products p ON p.id = s.item")->contains("SEARCH p USING INTEGER PRIMARY KEY (rowid=?)"), TRUE)
+        r->expectBool("an ORDER BY with no index sorts", plan(db, "EXPLAIN QUERY PLAN SELECT * FROM sales ORDER BY qty")->contains("USE TEMP B-TREE FOR ORDER BY"), TRUE)
+        r->expectBool("index the column", runs(db, "CREATE INDEX idx_qty ON sales(qty)"), TRUE)
+        r->expectString("and the same query searches it", plan(db, "EXPLAIN QUERY PLAN SELECT * FROM sales WHERE qty = 5"), "SEARCH sales USING INDEX idx_qty (qty=?)")
+        r->expectBool("and the ORDER BY reads it in order", plan(db, "EXPLAIN QUERY PLAN SELECT * FROM sales ORDER BY qty")->contains("TEMP B-TREE"), FALSE)
+        r->expectBool("DROP INDEX", runs(db, "DROP INDEX idx_qty"), TRUE)
+        r->expectString("and it scans again", plan(db, "EXPLAIN QUERY PLAN SELECT * FROM sales WHERE qty = 5"), "SCAN sales")
+        r->expectString("dropping it twice is refused", failure(db, "DROP INDEX idx_qty"), "no such index: idx_qty")
+        r->expectBool("a plan for a DELETE", plan(db, "EXPLAIN QUERY PLAN DELETE FROM sales WHERE qty = 5")->contains("sales"), TRUE)
+        r->expectInt("runs nothing: the rows are all there", count(db, "SELECT count(*) FROM sales"), 3)
+        r->expectString("a plan for a bad query is refused", failure(db, "EXPLAIN QUERY PLAN SELECT * FROM nosuch"), "no such table: nosuch")
+
+        r->beginSection("V2 EXPLAIN: the bytecode")
+        SQLite::Statement ex := CREATE SQLite::Statement()
+        IF db->prepare(text("EXPLAIN SELECT * FROM products")) THEN { ex := $= }
+        r->expectInt("bytecode has eight columns", ex->columnCount(), 8)
+        r->expectString("the second is the opcode", shown(ex->columnName(1)), "opcode")
+        r->expectBool("a first instruction", advance(ex), TRUE)
+        {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(ex)
+            r->expectString("is Init", shown(row->getText(1)), "Init")
+        }
+        r->expectBool("and more follow", advance(ex), TRUE)
+        r->expectString("a schema change while a statement reads is refused", failure(db, "DROP INDEX idx_price"), "database table is locked")
+        r->expectStatusSuccess("reset() the statement", ex->reset())
+        r->expectBool("then the change runs", runs(db, "DROP INDEX idx_price"), TRUE)
+
+        r->beginSection("V2 schema: DROP TABLE")
+        r->expectBool("drop the child", runs(db, "DROP TABLE sales"), TRUE)
+        r->expectString("it is gone", failure(db, "SELECT * FROM sales"), "no such table: sales")
+        r->expectInt("and so are its indexes", count(db, "SELECT count(*) FROM sqlite_schema WHERE tbl_name = 'sales'"), 0)
+        r->expectBool("then the parent", runs(db, "DROP TABLE products"), TRUE)
+        r->expectInt("the schema is empty", count(db, "SELECT count(*) FROM sqlite_schema"), 0)
+        r->expectString("dropping it twice is refused", failure(db, "DROP TABLE products"), "no such table: products")
+        r->expectBool("IF EXISTS is not", runs(db, "DROP TABLE IF EXISTS products"), TRUE)
+        r->expectStatusSuccess("close()", db->close())
+    }
+
+    /// The `detail` column of every row of a plan, joined with " | ".
+    METHOD plan(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS String {
+        String all = ""
+        SQLite::Statement q := CREATE SQLite::Statement()
+        IF db->prepare(text(sql)) THEN { q := $= }
+        ELSE {
+            all := $ERR_MESSAGE
+            RETURN (all)
+        }
+        boolean firstRow = TRUE
+        WHILE advance(q) DO {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+            String detail := shown(row->getText(3))
+            IF firstRow THEN { all := detail }
+            ELSE { all := ("$1 | $2")->format(all, detail) }
+            firstRow = FALSE
+        }
+        RETURN (all)
+    }
+
+    /// The text of the first column of the first row of `sql`, "" if none.
+    METHOD first(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS String {
+        String s = ""
+        SQLite::Statement q := CREATE SQLite::Statement()
+        IF db->prepare(text(sql)) THEN { q := $= }
+        IF advance(q) THEN {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+            s := shown(row->getText(0))
+        }
+        RETURN (s)
+    }
+
+    /// How many result columns `sql` has, -1 if it does not prepare.
+    METHOD columns(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS int32 {
+        int32 n = -1
+        IF db->prepare(text(sql)) THEN {
+            SQLite::Statement q := $=
+            n = q->columnCount()
+        }
+        RETURN (n)
+    }
+
+    /// The message exec(sql) fails with, "" if it succeeds.
+    METHOD failure(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS String {
+        String why = ""
+        IF db->exec(text(sql)) THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    /// `d` as a String, or `<EMPTY>` when it is EMPTY.
+    METHOD shown(SQLite::DBString d) RETURNS String {
+        String s = "<EMPTY>"
+        IF d IS VALID THEN {
+            IF d->toString() THEN { s := $= }
+        }
+        RETURN (s)
+    }
+
+    METHOD text(REFERENCE String s) RETURNS SQLite::DBString {
+        SQLite::DBString d := s INTO SQLite::DBString
+        RETURN (d)
+    }
+
+    METHOD runs(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        IF db->exec(text(sql)) THEN { ok = TRUE }
+        RETURN (ok)
+    }
+
+    METHOD advance(MUTABLE REFERENCE SQLite::Statement stmt) RETURNS boolean {
+        boolean more = FALSE
+        IF stmt->step() THEN { more = $= }
+        RETURN (more)
+    }
+
+    /// The first column of the first row of `sql` as an int64, -1 if there is none.
+    METHOD count(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS int64 {
+        int64 n = -1
+        SQLite::Statement q := CREATE SQLite::Statement()
+        IF db->prepare(text(sql)) THEN { q := $= }
+        IF advance(q) THEN {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+            IF row->getInt64(0) THEN { n = $= }
+        }
+        RETURN (n)
+    }
+}

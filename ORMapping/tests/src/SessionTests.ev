@@ -1,0 +1,145 @@
+// SessionTests.ev — R3/R4: Session, ManagedRep, ManagedEntity.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS SessionTests {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        Probe p := CREATE Probe()
+
+        r->beginSection("R4 ManagedRep: bookkeeping")
+        TestPersonRep rep := CREATE TestPersonRep()
+        r->expectBool("a fresh Rep is transient", rep->objectState() == ORMapping::ObjectState.TRANSIENT, TRUE)
+        r->expectBool("with a null identity", rep->identity()->isNull(), TRUE)
+        r->expectInt("version 0", rep->rowVersion(), 0)
+        r->expectInt("two columns", rep->columnCount(), 2)
+        r->expectBool("nothing dirty", rep->isDirty(), FALSE)
+        rep->setAge(7)
+        r->expectBool("a setter marks the Rep dirty", rep->isDirty(), TRUE)
+        r->expectBool("and its own column", rep->isColumnDirty(1), TRUE)
+        r->expectBool("and no other", rep->isColumnDirty(0), FALSE)
+        r->expectBool("an out-of-range column is not dirty", rep->isColumnDirty(9), FALSE)
+        ORMapping::ObjectIdentity id := ORMapping::OIDFactory.generateOID()
+        rep->loaded(id, 4)
+        r->expectBool("loaded(): managed", rep->objectState() == ORMapping::ObjectState.MANAGED, TRUE)
+        r->expectBool("its identity", rep->identity()->equals(id), TRUE)
+        r->expectInt("its version", rep->rowVersion(), 4)
+        r->expectBool("a load leaves nothing dirty", rep->isDirty(), FALSE)
+        ORMapping::ManagedRep plain := CREATE ORMapping::ManagedRep(0)
+        r->expectString("an unmapped Rep's type name", plain->typeName(), "object")
+
+        r->beginSection("R4 ManagedEntity: transient")
+        TestPerson ann := CREATE TestPerson()
+        r->expectBool("isTransient", ann->isTransient(), TRUE)
+        r->expectBool("not isPersistent", ann->isPersistent(), FALSE)
+        r->expectBool("not isProxy", ann->isProxy(), FALSE)
+        r->expectStatusSuccess("setName without a transaction", ann->setName("Ann"))
+        r->expectStatusSuccess("setAge without a transaction", ann->setAge(30))
+        String n = ""
+        IF ann->name() THEN { n := $RETURNED }
+        r->expectString("name without a transaction", n, "Ann")
+
+        r->beginSection("R4 ManagedEntity: a name for a row")
+        ORMapping::ObjectIdentity rowId := ORMapping::OIDFactory.generateOID()
+        TestPerson named := CREATE TestPerson(rowId)
+        r->expectBool("not transient", named->isTransient(), FALSE)
+        r->expectBool("isPersistent", named->isPersistent(), TRUE)
+        r->expectBool("isProxy", named->isProxy(), TRUE)
+        r->expectBool("its identity", named->identity()->equals(rowId), TRUE)
+        String why = ""
+        IF named->name() THEN { } ELSE { why := $ERR_MESSAGE }
+        r->expectString("transient accessors refuse it", why, "TestPerson is not transient: pass a transaction")
+        r->expectStatusFailure("as do transient setters", named->setName("x"))
+        TestPerson sameRow := CREATE TestPerson(named->identity())
+        r->expectBool("a second entity for the same row names it too", sameRow->identity()->equals(rowId), TRUE)
+
+        r->beginSection("R4 ManagedEntity: copies, equality, collections")
+        TestPerson nameCopy := DUPLICATE named
+        r->expectBool("a managed clone names the same row", nameCopy->identity()->equals(rowId), TRUE)
+        r->expectBool("and equals the original", nameCopy->equals(named), TRUE)
+        r->expectBool("and hashes alike", nameCopy->hash() == named->hash(), TRUE)
+        r->expectBool("it is not transient", nameCopy->isTransient(), FALSE)
+        TestPerson otherRow := CREATE TestPerson(ORMapping::OIDFactory.generateOID())
+        r->expectBool("another row is not equal", named->equals(otherRow), FALSE)
+        r->expectBool("entities order by identity", named->isLessThan(otherRow) OR otherRow->isLessThan(named), TRUE)
+        TestPerson original := CREATE TestPerson()
+        r->expectStatusSuccess("a transient's name", original->setName("Orig"))
+        r->expectStatusSuccess("and age", original->setAge(9))
+        TestPerson twin := DUPLICATE original
+        r->expectBool("a transient clone is transient", twin->isTransient(), TRUE)
+        String twinName = ""
+        IF twin->name() THEN { twinName := $RETURNED }
+        r->expectString("with a copy of the data", twinName, "Orig")
+        r->expectStatusSuccess("change the copy", twin->setName("Twin"))
+        String origName = ""
+        IF original->name() THEN { origName := $RETURNED }
+        r->expectString("the original is untouched", origName, "Orig")
+        r->expectBool("a transient equals nothing, not even its clone", original->equals(twin), FALSE)
+        r->expectBool("not even itself", original->equals(original), FALSE)
+        r->expectBool("a transient hashes to 0", original->hash() == 0, TRUE)
+        Array[TestPerson] list := CREATE Array[TestPerson]()
+        r->expectStatusSuccess("into an Array", list->append(DUPLICATE named))
+        r->expectStatusSuccess("a second", list->append(DUPLICATE otherRow))
+        r->expectInt("two in the Array", list->size(), 2)
+        // PARKED until gh #518 (E2037 ignores an inherited Hashable): an entity as a Set element.
+        // Restore these lines when it is fixed.
+        // Set[TestPerson, DefaultHasher[TestPerson]] rowsSeen := CREATE Set[TestPerson, DefaultHasher[TestPerson]]()
+        // r->expectStatusSuccess("into a Set", rowsSeen->add(DUPLICATE named))
+        // IF rowsSeen->add(DUPLICATE nameCopy) IS FAILURE THEN { }      // already present: either answer is fine
+        // r->expectInt("two names for one row are one element", rowsSeen->size(), 1)
+        // r->expectBool("the Set finds the row by any of its names", rowsSeen->contains(nameCopy), TRUE)
+
+        r->beginSection("R3 Session: open and close")
+        ORMapping::ORMapper m := CREATE ORMapping::ORMapper()
+        r->expectStatusSuccess("register", m->register("t", ":memory:"))
+        r->expectStatusSuccess("table", TestPersonMap.createTable(m->brokerFor("t")))
+        ORMapping::Session s := CREATE ORMapping::Session(m, "t")
+        r->expectBool("not open before open()", s->isOpen(), FALSE)
+        r->expectString("its broker's name", s->brokerName(), "t")
+        {
+            ORMapping::Transaction early := CREATE ORMapping::Transaction(s, m)
+            String closed := p->messageOf(early->begin())
+            r->expectString("begin() on a Session not open", closed, "the Session is not open")
+        }
+        r->expectStatusSuccess("open()", s->open())
+        r->expectBool("open", s->isOpen(), TRUE)
+        r->expectInt("an empty Cache", s->size(), 0)
+        ORMapping::Session lost := CREATE ORMapping::Session(m, "nosuch")
+        r->expectString("open() on an unknown broker", p->messageOf(lost->open()), "no broker named 'nosuch'")
+        r->expectBool("stays closed", lost->isOpen(), FALSE)
+
+        Rows rows := CREATE Rows()
+        ORMapping::ObjectIdentity bobId := rows->seed(m, "Bob", 50)
+        TestPerson bob := CREATE TestPerson(bobId)
+        r->expectBool("not local before a load", bob->isLocal(s), FALSE)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            r->expectString("a load", rows->seen(bob, tx), "Bob")
+            r->expectBool("local after it", bob->isLocal(s), TRUE)
+            r->expectInt("one Rep in the Cache", s->size(), 1)
+            r->expectString("close() inside a transaction", p->messageOf(s->close()), "a transaction is still open on this Session")
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+        r->expectStatusSuccess("close()", s->close())
+        r->expectBool("closed", s->isOpen(), FALSE)
+        r->expectBool("the Cache went with it", bob->isLocal(s), FALSE)
+        r->expectStatusSuccess("open() again", s->open())
+        r->expectInt("a fresh, empty Cache", s->size(), 0)
+        ORMapping::Session other := CREATE ORMapping::Session(m, "t")
+        r->expectStatusSuccess("a second Session on the same broker", other->open())
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(other, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            r->expectString("loads its own copy", rows->seen(bob, tx), "Bob")
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+        r->expectBool("local to the second Session", bob->isLocal(other), TRUE)
+        r->expectBool("not to the first", bob->isLocal(s), FALSE)
+    }
+}

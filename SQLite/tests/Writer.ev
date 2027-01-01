@@ -1,0 +1,48 @@
+// Writer.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// One PARALLEL task's whole life, for V2 Phase 5: its own connection to the
+// shared WAL file, a busy timeout, and `n` inserts tagged with its task number.
+// A failed insert is counted as busy when its primary code is SQLITE_BUSY (any
+// extended form), otherwise as other.
+CLASS Writer {
+    PRIVATE int64 okCount
+    PRIVATE int64 busyCount
+    PRIVATE int64 otherCount
+
+    INIT() {
+        .okCount = 0
+        .busyCount = 0
+        .otherCount = 0
+    }
+
+    MODIFY METHOD work(int64 task, int32 n, int32 timeoutMs) {
+        String file = "/tmp/envzn_sqlite_wal.db"
+        SQLite::Database db := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE)
+        STATUS opened = db->connect()
+        IF opened IS FAILURE THEN {
+            .otherCount = n INTO int64
+            RETURN
+        }
+        STATUS waits = db->setBusyTimeout(timeoutMs)
+        IF waits IS FAILURE THEN { .otherCount = .otherCount + 1 }
+        FOR (int32 i = 0; i < n; i++) {
+            IF db->exec(("INSERT INTO w VALUES ($1, $2)")->format(task, i) INTO SQLite::DBString) THEN {
+                .okCount = .okCount + 1
+            }
+            ELSE {
+                IF ($ERR_CODE BAND 0xFF) == 5 THEN { .busyCount = .busyCount + 1 }
+                ELSE { .otherCount = .otherCount + 1 }
+            }
+        }
+    }
+
+    METHOD ok() RETURNS int64 { RETURN (.okCount) }
+    METHOD busy() RETURNS int64 { RETURN (.busyCount) }
+    METHOD other() RETURNS int64 { RETURN (.otherCount) }
+}

@@ -1,0 +1,15 @@
+// LockError.ev — a RecursiveLock used wrongly.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// Raised when a thread releases a RecursiveLock it does not hold: a programming error.
+CLASS LockError EXTENDS Error {
+    /// Creates the error carrying `message`, naming the misuse.
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

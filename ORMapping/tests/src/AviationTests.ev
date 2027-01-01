@@ -1,0 +1,475 @@
+// AviationTests.ev — R5: the reference model's aggregates over SQLite (ormapping-design.md §1.1).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS AviationTests {
+    INIT() { }
+
+    METHOD must(MUTABLE REFERENCE evTest::TestRunner r, STATUS st) {
+        IF st IS FAILURE THEN {
+            Probe p := CREATE Probe()
+            r->fail("unexpected FAILURE", p->messageOf(st))
+        }
+    }
+
+    METHOD n(MUTABLE REFERENCE ORMapping::ORMapper m, REFERENCE String sql) RETURNS int64 {
+        Probe p := CREATE Probe()
+        RETURN (p->count(m->brokerFor("air"), sql))
+    }
+
+    METHOD contains(REFERENCE String text, REFERENCE String part) RETURNS boolean {
+        IF text->find(part) THEN { RETURN (TRUE) }
+        RETURN (FALSE)
+    }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        Probe p := CREATE Probe()
+        ORMapping::ORMapper m := CREATE ORMapping::ORMapper()
+        must(r, m->register("air", ":memory:"))
+        must(r, AviationSchema.create(m->brokerFor("air")))
+        ORMapping::Session s := CREATE ORMapping::Session(m, "air")
+        must(r, s->open())
+
+        r->beginSection("R5 transient objects")
+        Location jfk := CREATE Location()
+        r->expectStatusSuccess("setCode without a transaction", jfk->setCode("JFK"))
+        must(r, jfk->setName("John F. Kennedy"))
+        Location lax := CREATE Location()
+        must(r, lax->setCode("LAX"))
+        must(r, lax->setName("Los Angeles"))
+        Location enroute := CREATE Location()
+        must(r, enroute->setCode("ENROUTE"))
+        String code = ""
+        IF jfk->code() THEN { code := $RETURNED }
+        r->expectString("read back without a transaction", code, "JFK")
+        r->expectBool("transient", jfk->isTransient(), TRUE)
+        Location twin := DUPLICATE jfk
+        must(r, twin->setCode("JFK2"))
+        String still = ""
+        IF jfk->code() THEN { still := $RETURNED }
+        r->expectString("a transient clone copies the data, independently", still, "JFK")
+
+        r->beginSection("R5 an aggregate and its links, inserted in one transaction")
+        FlightPlan plan1 := CREATE FlightPlan()
+        must(r, plan1->setDocument("KJFK DCT KLAX"))
+        FlightPlan plan2 := CREATE FlightPlan()
+        must(r, plan2->setDocument("KJFK DCT KSFO"))
+        FlightLeg leg1 := CREATE FlightLeg()
+        FlightLeg leg2 := CREATE FlightLeg()
+        Aircraft plane := CREATE Aircraft()
+        must(r, plane->setTailnumber("N123"))
+        must(r, plane->setMake("Boeing"))
+        must(r, plane->setModel("737"))
+        must(r, plane->setFueled(TRUE))
+        Flight aa1 := CREATE Flight()
+        must(r, aa1->setNumber("AA1"))
+        DateTime departs := CREATE DateTime(1700000000000)
+        ORMapping::ObjectIdentity aa1Id = CREATE ORMapping::ObjectIdentity()
+        ORMapping::ObjectIdentity planeId = CREATE ORMapping::ObjectIdentity()
+        ORMapping::ObjectIdentity jfkId = CREATE ORMapping::ObjectIdentity()
+        ORMapping::ObjectIdentity laxId = CREATE ORMapping::ObjectIdentity()
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            must(r, tx->add(jfk))
+            must(r, tx->add(lax))
+            must(r, tx->add(enroute))
+            must(r, tx->add(plan1))
+            must(r, tx->add(plan2))
+            must(r, tx->add(leg1))
+            must(r, tx->add(leg2))
+            must(r, tx->add(plane))
+            must(r, tx->add(aa1))
+            r->expectStatusSuccess("link a leg to new locations", leg1->setOrigin(tx, jfk))
+            must(r, leg1->setDestination(tx, lax))
+            must(r, leg1->setAircraft(tx, plane))
+            must(r, leg1->setDeparture(tx, departs))
+            must(r, leg2->setOrigin(tx, lax))
+            must(r, leg2->setDestination(tx, jfk))
+            must(r, plane->setLocation(tx, jfk))
+            r->expectStatusSuccess("link the flight to its plans", aa1->setPrimaryPlan(tx, plan1))
+            must(r, aa1->setAlternatePlan(tx, plan2))
+            r->expectStatusSuccess("add the first leg", aa1->addToLegs(tx, leg1))
+            must(r, aa1->addToLegs(tx, leg2))
+            r->expectString("adding a leg twice", p->messageOf(aa1->addToLegs(tx, leg1)), "Flight: that FlightLeg is already in legs")
+            Location sfo := CREATE Location()
+            must(r, sfo->setCode("SFO"))
+            r->expectString("linking to a transient object", p->messageOf(leg2->setOrigin(tx, sfo)), "Location is transient: add it to the Session before linking to it")
+            r->expectStatusSuccess("commit the graph", tx->commit())
+        }
+        r->expectInt("3 locations", n(m, "SELECT count(*) FROM Location"), 3)
+        r->expectInt("2 plans", n(m, "SELECT count(*) FROM FlightPlan"), 2)
+        r->expectInt("2 legs", n(m, "SELECT count(*) FROM FlightLeg"), 2)
+        r->expectInt("1 aircraft", n(m, "SELECT count(*) FROM Aircraft"), 1)
+        r->expectInt("1 flight", n(m, "SELECT count(*) FROM Flight"), 1)
+        r->expectInt("2 junction rows", n(m, "SELECT count(*) FROM Flight_legs"), 2)
+        r->expectInt("the flight's plan link resolved to the plan's minted identity", n(m, "SELECT count(*) FROM Flight f JOIN FlightPlan p ON f.primaryPlan = p.oidval WHERE p.document = 'KJFK DCT KLAX'"), 1)
+        r->expectInt("a leg's origin resolved", n(m, "SELECT count(*) FROM FlightLeg l JOIN Location o ON l.origin = o.oidval WHERE o.code = 'JFK'"), 1)
+        r->expectInt("the leg order kept: position 0 is the 1700000000000 departure", n(m, "SELECT count(*) FROM Flight_legs j JOIN FlightLeg l ON j.related = l.oidval WHERE j.position = 0 AND l.departure = 1700000000000"), 1)
+        r->expectInt("the aircraft's location resolved", n(m, "SELECT count(*) FROM Aircraft a JOIN Location o ON a.location = o.oidval WHERE o.code = 'JFK'"), 1)
+        r->expectInt("a boolean stored as 1", n(m, "SELECT fueled FROM Aircraft"), 1)
+        r->expectInt("no foreign key violations", n(m, "SELECT count(*) FROM pragma_foreign_key_check"), 0)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            aa1Id = tx->resolve(aa1->identity())
+            planeId = tx->resolve(plane->identity())
+            jfkId = tx->resolve(jfk->identity())
+            laxId = tx->resolve(lax->identity())
+            must(r, tx->commit())
+        }
+        r->expectBool("identities minted", aa1Id->isMinted() AND planeId->isMinted() AND jfkId->isMinted(), TRUE)
+
+        r->beginSection("R5 load an aggregate in a fresh Session")
+        ORMapping::Session s2 := CREATE ORMapping::Session(m, "air")
+        must(r, s2->open())
+        Flight f := CREATE Flight(aa1Id)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            must(r, tx->begin())
+            String number = ""
+            IF f->number(tx) THEN { number := $RETURNED }
+            r->expectString("the flight's number", number, "AA1")
+            String doc = ""
+            IF f->primaryPlan(tx) THEN {
+                FlightPlan pp := $RETURNED
+                IF pp->document(tx) THEN { doc := $RETURNED }
+            }
+            r->expectString("its primary plan, followed", doc, "KJFK DCT KLAX")
+            int64 legCount = -1
+            String firstOrigin = ""
+            String secondOrigin = ""
+            String tail = ""
+            boolean fueled = FALSE
+            int64 departure = -1
+            int64 wheelsUp = -1
+            IF f->legs(tx) THEN {
+                Array[FlightLeg] legs := $RETURNED
+                legCount = legs->size()
+                IF legs->size() > 0 THEN {
+                    MUTABLE REFERENCE FlightLeg first =@ legs[0]
+                    IF first->origin(tx) THEN {
+                        Location o := $RETURNED
+                        IF o->code(tx) THEN { firstOrigin := $RETURNED }
+                    }
+                    IF first->aircraft(tx) THEN {
+                        Aircraft a := $RETURNED
+                        IF a->tailnumber(tx) THEN { tail := $RETURNED }
+                        IF a->fueled(tx) THEN { fueled = $RETURNED }
+                    }
+                    IF first->departure(tx) THEN {
+                        DateTime d := $RETURNED
+                        departure = d->getEpochMs()
+                    }
+                    IF first->wheelsUp(tx) THEN {
+                        DateTime w := $RETURNED
+                        wheelsUp = w->getEpochMs()
+                    }
+                }
+                IF legs->size() > 1 THEN {
+                    MUTABLE REFERENCE FlightLeg second =@ legs[1]
+                    IF second->origin(tx) THEN {
+                        Location o := $RETURNED
+                        IF o->code(tx) THEN { secondOrigin := $RETURNED }
+                    }
+                }
+            }
+            r->expectInt("its two legs", legCount, 2)
+            r->expectString("in order: the first from JFK", firstOrigin, "JFK")
+            r->expectString("the second from LAX", secondOrigin, "LAX")
+            r->expectString("the first leg's aircraft", tail, "N123")
+            r->expectBool("a boolean read back", fueled, TRUE)
+            r->expectInt("a date read back", departure, 1700000000000)
+            r->expectInt("a NULL date reads as the epoch", wheelsUp, 0)
+            Aircraft a2 := CREATE Aircraft(planeId)
+            boolean hasCrew = TRUE
+            IF a2->hasCrew(tx) THEN { hasCrew = $RETURNED }
+            r->expectBool("a NULL link: hasCrew() is FALSE", hasCrew, FALSE)
+            String noCrew = ""
+            IF a2->crew(tx) THEN { } ELSE { noCrew := $ERR_MESSAGE }
+            r->expectString("and following it is a FAILURE", noCrew, "Aircraft: no crew")
+            String make = ""
+            IF a2->make(tx) THEN { make := $RETURNED }
+            r->expectString("a string attribute", make, "Boeing")
+            must(r, tx->commit())
+        }
+
+        r->beginSection("R5 change: an attribute and a link")
+        Aircraft plane2 := CREATE Aircraft(planeId)
+        Location laxName := CREATE Location(laxId)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            must(r, tx->begin())
+            must(r, plane2->setFueled(tx, FALSE))
+            must(r, plane2->setLocation(tx, laxName))
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+        r->expectInt("fueled now 0", n(m, "SELECT fueled FROM Aircraft"), 0)
+        r->expectInt("version 2", n(m, "SELECT version FROM Aircraft"), 2)
+        r->expectInt("its location now LAX", n(m, "SELECT count(*) FROM Aircraft a JOIN Location o ON a.location = o.oidval WHERE o.code = 'LAX'"), 1)
+
+        r->beginSection("R5 a version conflict on an aggregate root")
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            must(r, plane->setMake(tx, "Airbus"))
+            STATUS c = tx->commit()
+            r->expectBool("the first Session's stale aircraft is refused", contains(p->messageOf(c), "version conflict: Aircraft"), TRUE)
+        }
+        r->expectInt("the make unchanged", n(m, "SELECT count(*) FROM Aircraft WHERE make = 'Boeing'"), 1)
+
+        r->beginSection("R5 REQUIRED and MANDATORY")
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            Location nameless := CREATE Location()
+            must(r, nameless->setName("no code"))
+            must(r, tx->add(nameless))
+            r->expectString("a REQUIRED attribute left empty", p->messageOf(tx->commit()), "Location: code is required")
+        }
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            FlightLeg half := CREATE FlightLeg()
+            must(r, tx->add(half))
+            must(r, half->setOrigin(tx, laxName))
+            r->expectString("a MANDATORY link left empty", p->messageOf(tx->commit()), "FlightLeg: destination is required")
+        }
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            FlightPlan lone := CREATE FlightPlan()
+            must(r, lone->setDocument("x"))
+            Flight noLegs := CREATE Flight()
+            must(r, noLegs->setNumber("AA0"))
+            must(r, tx->add(lone))
+            must(r, tx->add(noLegs))
+            must(r, noLegs->setPrimaryPlan(tx, lone))
+            r->expectString("a MANDATORY MANY with none", p->messageOf(tx->commit()), "Flight: legs needs at least one FlightLeg")
+        }
+        r->expectInt("nothing written: still 3 locations", n(m, "SELECT count(*) FROM Location"), 3)
+        r->expectInt("still 2 legs", n(m, "SELECT count(*) FROM FlightLeg"), 2)
+        r->expectInt("still 1 flight", n(m, "SELECT count(*) FROM Flight"), 1)
+
+        r->beginSection("R5 a UNIQUE INDEX")
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            Aircraft dup := CREATE Aircraft()
+            must(r, dup->setTailnumber("N123"))
+            must(r, tx->add(dup))
+            STATUS c = tx->commit()
+            r->expectStatusFailure("a second N123", c)
+            r->expectBool("sqlite3's message", contains(p->messageOf(c), "UNIQUE constraint failed"), TRUE)
+        }
+        r->expectInt("still 1 aircraft", n(m, "SELECT count(*) FROM Aircraft"), 1)
+
+        r->beginSection("R5 queries")
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            must(r, tx->begin())
+            int64 all = -1
+            IF LocationMap.all(tx) THEN {
+                Array[Location] places := $RETURNED
+                all = places->size()
+            }
+            r->expectInt("every Location", all, 3)
+            int64 flown = -1
+            ORMapping::QueryArgs byPlane := CREATE ORMapping::QueryArgs()
+            byPlane->addIdentity(planeId)
+            IF FlightLegMap.find(tx, "aircraft = ?", byPlane) THEN {
+                Array[FlightLeg] legs := $RETURNED
+                flown = legs->size()
+            }
+            r->expectInt("find: the legs an aircraft flies (held on the leg)", flown, 1)
+            ORMapping::QueryArgs byCode := CREATE ORMapping::QueryArgs()
+            byCode->addText("LAX")
+            int64 laxHits = -1
+            IF LocationMap.find(tx, "code = ?", byCode) THEN {
+                Array[Location] hit := $RETURNED
+                laxHits = hit->size()
+            }
+            r->expectInt("find by a bound text value", laxHits, 1)
+            ORMapping::QueryArgs injection := CREATE ORMapping::QueryArgs()
+            injection->addText("x' OR '1'='1")
+            int64 none = -1
+            IF LocationMap.find(tx, "code = ?", injection) THEN {
+                Array[Location] hit := $RETURNED
+                none = hit->size()
+            }
+            r->expectInt("a quote in a value is data, not SQL", none, 0)
+            String name = ""
+            IF LocationMap.get(tx, laxId) THEN {
+                Location l := $RETURNED
+                IF l->name(tx) THEN { name := $RETURNED }
+            }
+            r->expectString("get by identity", name, "Los Angeles")
+            ORMapping::ObjectIdentity nobody := ORMapping::OIDFactory.generateOID()
+            String why = ""
+            IF LocationMap.get(tx, nobody) THEN { } ELSE { why := $ERR_MESSAGE }
+            r->expectString("get of a row that isn't there", why, "no such Location")
+            must(r, tx->commit())
+        }
+
+        r->beginSection("R5 a MANY link changed later")
+        FlightLeg leg3 := CREATE FlightLeg()
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            must(r, tx->begin())
+            must(r, tx->add(leg3))
+            must(r, leg3->setOrigin(tx, laxName))
+            must(r, leg3->setDestination(tx, laxName))
+            r->expectStatusSuccess("add a third leg", f->addToLegs(tx, leg3))
+            must(r, tx->commit())
+        }
+        r->expectInt("3 junction rows", n(m, "SELECT count(*) FROM Flight_legs"), 3)
+        r->expectInt("the new one third", n(m, "SELECT max(position) FROM Flight_legs"), 2)
+        r->expectInt("the flight's version bumped", n(m, "SELECT version FROM Flight"), 2)
+
+        r->beginSection("R5 rollback of a link to a new object")
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            must(r, tx->begin())
+            must(r, tx->savepoint())
+            Location gate := CREATE Location()
+            must(r, gate->setCode("GATE"))
+            must(r, tx->add(gate))
+            must(r, plane2->setLocation(tx, gate))
+            must(r, tx->rollback())
+            String where = ""
+            IF plane2->location(tx) THEN {
+                Location l := $RETURNED
+                IF l->code(tx) THEN { where := $RETURNED }
+            }
+            r->expectString("the aircraft's link is back to LAX", where, "LAX")
+            must(r, tx->commit())
+        }
+        r->expectInt("no GATE written", n(m, "SELECT count(*) FROM Location WHERE code = 'GATE'"), 0)
+
+        r->beginSection("R5 shared reference data stays while referenced")
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            must(r, tx->begin())
+            Location jfkName := CREATE Location(jfkId)
+            must(r, jfkName->delete(tx))
+            STATUS c = tx->commit()
+            r->expectBool("deleting a Location a leg uses is refused", contains(p->messageOf(c), "FOREIGN KEY constraint failed"), TRUE)
+        }
+        r->expectInt("the failed COMMIT left no transaction open: level 0", s2->level(), 0)
+        r->expectInt("and the broker's lock released", m->brokerFor("air")->transactionDepth(), 0)
+        r->expectInt("JFK is still there", n(m, "SELECT count(*) FROM Location WHERE code = 'JFK'"), 1)
+
+        r->beginSection("R5 PROPAGATE-DELETE")
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            must(r, tx->begin())
+            r->expectStatusSuccess("delete the flight", f->delete(tx))
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+        r->expectInt("the flight is gone", n(m, "SELECT count(*) FROM Flight"), 0)
+        r->expectInt("and every leg inside it", n(m, "SELECT count(*) FROM FlightLeg"), 0)
+        r->expectInt("and both plans", n(m, "SELECT count(*) FROM FlightPlan"), 0)
+        r->expectInt("and the junction rows", n(m, "SELECT count(*) FROM Flight_legs"), 0)
+        r->expectInt("the aircraft, a root of its own, stays", n(m, "SELECT count(*) FROM Aircraft"), 1)
+        r->expectInt("the locations stay", n(m, "SELECT count(*) FROM Location"), 3)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            must(r, tx->begin())
+            Location jfkName := CREATE Location(jfkId)
+            must(r, jfkName->delete(tx))
+            r->expectStatusSuccess("JFK, no longer referenced, can go", tx->commit())
+        }
+        r->expectInt("2 locations", n(m, "SELECT count(*) FROM Location"), 2)
+
+        r->beginSection("R5 every other type, and two MANY links (Gadget)")
+        Gadget g := CREATE Gadget()
+        must(r, g->setLabel("Zoë's widget"))
+        must(r, g->setCount(42))
+        must(r, g->setSerial(9000000000))
+        must(r, g->setWeight(2.5))
+        binary[] keyBytes := [0x01, 0x02, 0x03]
+        must(r, g->setKey(keyBytes))
+        binary[] image := [0xFF, 0x00]
+        must(r, g->setImage(image))
+        ORMapping::ObjectIdentity tagged := ORMapping::OIDFactory.generateOID()
+        must(r, g->setTag(tagged))
+        Location home := CREATE Location(laxId)
+        Aircraft craft := CREATE Aircraft(planeId)
+        ORMapping::ObjectIdentity gadgetId = CREATE ORMapping::ObjectIdentity()
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            must(r, tx->begin())
+            must(r, tx->add(g))
+            r->expectStatusSuccess("a first MANY", g->addToSites(tx, home))
+            r->expectStatusSuccess("a second MANY", g->addToFleet(tx, craft))
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+        r->expectInt("one gadget row", n(m, "SELECT count(*) FROM Gadget"), 1)
+        r->expectInt("its sites junction", n(m, "SELECT count(*) FROM Gadget_sites"), 1)
+        r->expectInt("its fleet junction", n(m, "SELECT count(*) FROM Gadget_fleet"), 1)
+        r->expectInt("int stored", n(m, "SELECT count FROM Gadget"), 42)
+        r->expectInt("long stored", n(m, "SELECT serial FROM Gadget"), 9000000000)
+        r->expectInt("binary stored, 3 bytes", n(m, "SELECT length(key) FROM Gadget"), 3)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            must(r, tx->begin())
+            gadgetId = tx->resolve(g->identity())
+            must(r, tx->commit())
+        }
+        ORMapping::Session s3 := CREATE ORMapping::Session(m, "air")
+        must(r, s3->open())
+        Gadget back := CREATE Gadget(gadgetId)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s3, m)
+            must(r, tx->begin())
+            String label = ""
+            IF back->label(tx) THEN { label := $RETURNED }
+            r->expectString("wstring read back, non-ASCII intact", label, "Zoë's widget")
+            int32 count = 0
+            IF back->count(tx) THEN { count = $RETURNED }
+            r->expectInt("int read back", count, 42)
+            int64 serial = 0
+            IF back->serial(tx) THEN { serial = $RETURNED }
+            r->expectInt("long read back", serial, 9000000000)
+            float64 weight = 0.0
+            IF back->weight(tx) THEN { weight = $RETURNED }
+            r->expectFloat("double read back", weight, 2.5, 0.0)
+            int64 keyLen = -1
+            int64 secondByte = -1
+            IF back->key(tx) THEN {
+                binary[] k := $RETURNED
+                keyLen = k.length
+                uint8 b1 = k[1] INTO uint8
+                secondByte = b1 INTO int64
+            }
+            r->expectInt("binary read back", keyLen, 3)
+            r->expectInt("its bytes intact", secondByte, 2)
+            boolean tagOk = FALSE
+            IF back->tag(tx) THEN {
+                ORMapping::ObjectIdentity t = $RETURNED
+                tagOk = t->equals(tagged)
+            }
+            r->expectBool("oidval read back", tagOk, TRUE)
+            int64 sites = -1
+            IF back->sites(tx) THEN {
+                Array[Location] all := $RETURNED
+                sites = all->size()
+            }
+            r->expectInt("first MANY read back", sites, 1)
+            int64 fleet = -1
+            IF back->fleet(tx) THEN {
+                Array[Aircraft] all := $RETURNED
+                fleet = all->size()
+            }
+            r->expectInt("second MANY read back", fleet, 1)
+            r->expectStatusSuccess("change only the second MANY", back->removeFromFleet(tx, craft))
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+        r->expectInt("the fleet junction emptied", n(m, "SELECT count(*) FROM Gadget_fleet"), 0)
+        r->expectInt("the sites junction untouched", n(m, "SELECT count(*) FROM Gadget_sites"), 1)
+    }
+}

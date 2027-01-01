@@ -1,0 +1,232 @@
+// OIDKeyedDictionaryTests.ev — R1: the identity map's storage.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS OIDKeyedDictionaryTests {
+    INIT() { }
+
+    // An identity whose two halves are equal: its hash (low XOR high) is 0, so every one of
+    // these shares home slot 0 and they form one probe run.
+    METHOD colliding(int64 a) RETURNS ORMapping::ObjectIdentity {
+        uint128 v = NumericUtilities.toUint64(a)
+        ORMapping::ObjectIdentity id := CREATE ORMapping::ObjectIdentity((v LSHIFT 64) BOR v)
+        RETURN (id)
+    }
+
+    // An identity whose hash is 15: home slot 15 while the table holds 16, the last slot,
+    // so its probe run wraps to slot 0.
+    METHOD atEnd(int64 a) RETURNS ORMapping::ObjectIdentity {
+        uint128 v = NumericUtilities.toUint64(a)
+        uint128 fifteen = 15
+        ORMapping::ObjectIdentity id := CREATE ORMapping::ObjectIdentity((v LSHIFT 64) BOR (v BXOR fifteen))
+        RETURN (id)
+    }
+
+    METHOD spread(int64 i) RETURNS ORMapping::ObjectIdentity {
+        uint128 one = 1
+        uint128 v = NumericUtilities.toUint64(i * 7919 + 1)
+        ORMapping::ObjectIdentity id := CREATE ORMapping::ObjectIdentity((one LSHIFT 100) BOR v)
+        RETURN (id)
+    }
+
+    METHOD nameOf(MUTABLE REFERENCE ORMapping::OIDKeyedDictionary[TestRep] d, ORMapping::ObjectIdentity id) RETURNS String {
+        String s = "<absent>"
+        IF d->lookup(id) THEN {
+            MUTABLE REFERENCE TestRep t =@ $RETURNED
+            s := t->name()
+        }
+        RETURN (s)
+    }
+
+    METHOD put(MUTABLE REFERENCE ORMapping::OIDKeyedDictionary[TestRep] d, ORMapping::ObjectIdentity id, REFERENCE String name) RETURNS STATUS {
+        TestRep t := CREATE TestRep(id, name)
+        RETURN (d->add(id, t))
+    }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("R1 OIDKeyedDictionary: empty")
+        ORMapping::OIDKeyedDictionary[TestRep] d := CREATE ORMapping::OIDKeyedDictionary[TestRep]()
+        ORMapping::ObjectIdentity a := CREATE ORMapping::ObjectIdentity(11)
+        ORMapping::ObjectIdentity b := CREATE ORMapping::ObjectIdentity(22)
+        r->expectInt("size 0", d->size(), 0)
+        r->expectBool("contains nothing", d->contains(a), FALSE)
+        String miss = ""
+        IF d->lookup(a) THEN { } ELSE { miss := $ERR_MESSAGE }
+        r->expectString("lookup of an absent identity", miss, "no such identity")
+        r->expectStatusFailure("remove of an absent identity", d->remove(a))
+
+        r->beginSection("R1 OIDKeyedDictionary: add, lend, change in place")
+        r->expectStatusSuccess("add a", put(d, a, "Ann"))
+        r->expectStatusSuccess("add b", put(d, b, "Bob"))
+        r->expectInt("size 2", d->size(), 2)
+        r->expectBool("contains a", d->contains(a), TRUE)
+        r->expectString("lookup a", nameOf(d, a), "Ann")
+        IF d->lookup(b) THEN {
+            MUTABLE REFERENCE TestRep t =@ $RETURNED
+            t->rename("Robert")
+        }
+        r->expectString("a change through the lent borrow stays", nameOf(d, b), "Robert")
+        int32 touched = -1
+        IF d->lookup(b) THEN {
+            MUTABLE REFERENCE TestRep t =@ $RETURNED
+            touched = t->touchCount()
+        }
+        r->expectInt("it is the same object, not a copy", touched, 1)
+
+        r->beginSection("R1 OIDKeyedDictionary: refusals")
+        String dup = ""
+        IF put(d, a, "Impostor") IS FAILURE THEN { dup = "refused" }
+        r->expectString("a duplicate identity", dup, "refused")
+        r->expectString("the original is untouched", nameOf(d, a), "Ann")
+        r->expectInt("size still 2", d->size(), 2)
+        ORMapping::ObjectIdentity none := CREATE ORMapping::ObjectIdentity()
+        String nul = ""
+        IF put(d, none, "Nobody") IS FAILURE THEN { nul = "refused" }
+        r->expectString("the null identity", nul, "refused")
+        r->expectInt("size still 2 after the null", d->size(), 2)
+
+        r->beginSection("R1 OIDKeyedDictionary: remove")
+        r->expectStatusSuccess("remove a", d->remove(a))
+        r->expectInt("size 1", d->size(), 1)
+        r->expectBool("a is gone", d->contains(a), FALSE)
+        r->expectString("b survives", nameOf(d, b), "Robert")
+        r->expectStatusFailure("removing a again", d->remove(a))
+        r->expectStatusSuccess("a may be added again", put(d, a, "Ann II"))
+        r->expectString("the new a", nameOf(d, a), "Ann II")
+
+        r->beginSection("R1 OIDKeyedDictionary: one probe run, holes in the middle")
+        ORMapping::OIDKeyedDictionary[TestRep] c := CREATE ORMapping::OIDKeyedDictionary[TestRep]()
+        FOR (int64 i = 1; i <= 10; i++) {
+            IF put(c, colliding(i), ("c$1")->format(i)) IS FAILURE THEN { r->fail("colliding add", "refused") }
+        }
+        r->expectInt("ten colliding identities kept", c->size(), 10)
+        r->expectStatusSuccess("remove the 3rd of the run", c->remove(colliding(3)))
+        r->expectStatusSuccess("remove the 7th", c->remove(colliding(7)))
+        r->expectStatusSuccess("remove the 1st, the run's head", c->remove(colliding(1)))
+        int32 found = 0
+        int32 wrong = 0
+        FOR (int64 i = 1; i <= 10; i++) {
+            boolean gone = (i == 1) OR (i == 3) OR (i == 7)
+            IF c->contains(colliding(i)) THEN {
+                found = found + 1
+                IF gone THEN { wrong = wrong + 1 }
+                IF NOT nameOf(c, colliding(i))->equals(("c$1")->format(i)) THEN { wrong = wrong + 1 }
+            }
+            ELSE {
+                IF NOT gone THEN { wrong = wrong + 1 }
+            }
+        }
+        r->expectInt("seven remain, each findable past the holes", found, 7)
+        r->expectInt("and each the right one", wrong, 0)
+        r->expectStatusSuccess("the 3rd re-added at the run's end", put(c, colliding(3), "c3 again"))
+        r->expectString("found", nameOf(c, colliding(3)), "c3 again")
+
+        r->beginSection("R1 OIDKeyedDictionary: a probe run that wraps past the last slot")
+        ORMapping::OIDKeyedDictionary[TestRep] w := CREATE ORMapping::OIDKeyedDictionary[TestRep]()
+        FOR (int64 i = 1; i <= 5; i++) {
+            IF put(w, atEnd(i), ("w$1")->format(i)) IS FAILURE THEN { r->fail("wrapping add", "refused") }
+        }
+        r->expectInt("the table has not grown: 16 slots", w->capacity(), 16)
+        r->expectStatusSuccess("remove the run's head, in the last slot", w->remove(atEnd(1)))
+        r->expectStatusSuccess("remove one past the wrap", w->remove(atEnd(3)))
+        int32 wrapWrong = 0
+        FOR (int64 i = 1; i <= 5; i++) {
+            boolean gone = (i == 1) OR (i == 3)
+            IF w->contains(atEnd(i)) == gone THEN { wrapWrong = wrapWrong + 1 }
+        }
+        r->expectInt("the rest are found across the wrap", wrapWrong, 0)
+        r->expectString("w5", nameOf(w, atEnd(5)), "w5")
+
+        r->beginSection("R1 OIDKeyedDictionary: 10,000 entries, growth by move")
+        ORMapping::OIDKeyedDictionary[TestRep] big := CREATE ORMapping::OIDKeyedDictionary[TestRep]()
+        int32 refused = 0
+        FOR (int64 i = 0; i < 10000; i++) {
+            IF put(big, spread(i), ("p$1")->format(i)) IS FAILURE THEN { refused = refused + 1 }
+        }
+        r->expectInt("none refused", refused, 0)
+        r->expectInt("size 10,000", big->size(), 10000)
+        r->expectInt("capacity 16,384 (load at most 3/4)", big->capacity(), 16384)
+        int32 lost = 0
+        FOR (int64 i = 0; i < 10000; i++) {
+            IF NOT nameOf(big, spread(i))->equals(("p$1")->format(i)) THEN { lost = lost + 1 }
+        }
+        r->expectInt("every one found with its own value after ten moves", lost, 0)
+
+        r->beginSection("R1 OIDKeyedDictionary: remove half of 10,000")
+        int32 removeFailed = 0
+        FOR (int64 i = 0; i < 10000; i = i + 2) {
+            IF big->remove(spread(i)) IS FAILURE THEN { removeFailed = removeFailed + 1 }
+        }
+        r->expectInt("5,000 removed", removeFailed, 0)
+        r->expectInt("size 5,000", big->size(), 5000)
+        int32 halfWrong = 0
+        FOR (int64 i = 0; i < 10000; i++) {
+            boolean even = (i % 2) == 0
+            IF big->contains(spread(i)) == even THEN { halfWrong = halfWrong + 1 }
+        }
+        r->expectInt("the even ones gone, the odd ones all there", halfWrong, 0)
+
+        r->beginSection("R1 OIDKeyedDictionary: slot iteration")
+        int64 live = 0
+        int32 mismatched = 0
+        FOR (int64 s = 0; s < big->capacity(); s++) {
+            IF big->isLive(s) THEN {
+                live = live + 1
+                ORMapping::ObjectIdentity k := big->keyAt(s)
+                IF big->atSlot(s) THEN {
+                    MUTABLE REFERENCE TestRep t =@ $RETURNED
+                    IF NOT t.id->equals(k) THEN { mismatched = mismatched + 1 }
+                }
+                ELSE { mismatched = mismatched + 1 }
+            }
+        }
+        r->expectInt("live slots = size", live, 5000)
+        r->expectInt("each slot's key is its value's identity", mismatched, 0)
+        String emptySlot = ""
+        int64 hole = 0
+        WHILE big->isLive(hole) DO { hole = hole + 1 }
+        IF big->atSlot(hole) THEN { } ELSE { emptySlot := $ERR_MESSAGE }
+        r->expectString("an empty slot lends nothing", emptySlot, "empty slot")
+
+        r->beginSection("R1 OIDKeyedDictionary: clear")
+        big->clear()
+        r->expectInt("size 0", big->size(), 0)
+        r->expectBool("an old key is gone", big->contains(spread(1)), FALSE)
+        r->expectStatusSuccess("usable again", put(big, spread(1), "again"))
+        r->expectString("found", nameOf(big, spread(1)), "again")
+
+        r->beginSection("R3 OIDKeyedDictionary: take")
+        ORMapping::OIDKeyedDictionary[TestRep] t := CREATE ORMapping::OIDKeyedDictionary[TestRep]()
+        FOR (int64 i = 1; i <= 6; i++) {
+            IF put(t, colliding(i), ("t$1")->format(i)) IS FAILURE THEN { r->fail("take setup", "refused") }
+        }
+        ORMapping::ObjectIdentity third = colliding(3)
+        String taken = ""
+        IF t->take(third) THEN {
+            TestRep out := $RETURNED
+            taken := out->name()
+        }
+        r->expectString("take hands the value over", taken, "t3")
+        r->expectInt("and removes it", t->size(), 5)
+        r->expectBool("its identity is gone", t->contains(third), FALSE)
+        int32 rest = 0
+        FOR (int64 i = 1; i <= 6; i++) {
+            IF (i != 3) AND (nameOf(t, colliding(i))->equals(("t$1")->format(i))) THEN { rest = rest + 1 }
+        }
+        r->expectInt("the rest of the run is still found", rest, 5)
+        String missing = ""
+        IF t->take(third) THEN { } ELSE { missing := $ERR_MESSAGE }
+        r->expectString("taking an absent identity", missing, "no such identity")
+        ORMapping::ObjectIdentity fresh := ORMapping::OIDFactory.generateOID()
+        IF t->take(colliding(5)) THEN {
+            TestRep moved := $RETURNED
+            r->expectStatusSuccess("re-keyed under a new identity", t->add(fresh, moved))
+        }
+        r->expectString("found under the new identity", nameOf(t, fresh), "t5")
+        r->expectBool("not under the old", t->contains(colliding(5)), FALSE)
+    }
+}

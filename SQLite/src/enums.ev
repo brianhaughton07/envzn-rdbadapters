@@ -1,0 +1,28 @@
+// enums.ev — the module's enums: how a Database opens, and its journal mode.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLite
+
+/// How `Database->connect()` opens its file (DESIGN.md §3.1). Each mode maps onto
+/// sqlite3's `SQLITE_OPEN_*` flags inside `Database`; `IN_MEMORY` ignores the path.
+ENUM DatabaseMode {
+    READ_ONLY           // open existing; fail if missing
+    READ_WRITE          // open existing; fail if missing
+    READ_WRITE_CREATE   // open or create
+    IN_MEMORY           // ":memory:" — path argument ignored
+}
+
+/// sqlite3's journal modes (`Database->setJournalMode`). WAL lets readers run
+/// beside one writer, the mode for several tasks each with its own connection
+/// to one file. An in-memory database only has MEMORY or OFF, whatever is asked.
+ENUM JournalMode {
+    DELETE      // the rollback journal is deleted after each transaction (the default)
+    TRUNCATE    // ... truncated to zero bytes instead
+    PERSIST     // ... kept, its header zeroed
+    MEMORY      // the rollback journal lives in memory
+    WAL         // write-ahead log
+    OFF         // no journal: no rollback, no crash safety
+}

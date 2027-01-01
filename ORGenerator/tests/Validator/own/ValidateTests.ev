@@ -1,0 +1,53 @@
+// ValidateTests.ev — the type checks, and what is deliberately not checked.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS ValidateTests {
+    INIT() { }
+
+    /// Parses each (file, text) pair into one model and validates it: the diagnostics.
+    METHOD check(REFERENCE String[] files, REFERENCE String[] texts) RETURNS Diagnostics {
+        Diagnostics d := CREATE Diagnostics()
+        DefParser p := CREATE DefParser()
+        Model m := CREATE Model()
+        FOR (int64 i = 0; i < files.length; i++) {
+            IF m->add(p->parse(files[i], texts[i], d)) IS FAILURE THEN { }
+        }
+        IF Validator.validate(m, d) IS FAILURE THEN { }      // the diagnostics are the result
+        RETURN (d)
+    }
+
+    METHOD one(REFERENCE String text) RETURNS Diagnostics {
+        String[] f := ["Bad.def"]
+        String[] t := [DUPLICATE text]
+        RETURN (check(f, t))
+    }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        Check k := CREATE Check()
+
+        r->beginSection("validate: the reference model is clean")
+        String[] files := ["Location.def", "Aircraft.def", "Crew.def", "FlightLeg.def", "Flight.def", "FlightPlan.def"]
+        String[] texts := [Defs.location(), Defs.aircraft(), Defs.crew(), Defs.flightLeg(), Defs.flight(), Defs.flightPlan()]
+        ORGenerator::Diagnostics clean := check(files, texts)
+        r->expectInt("no diagnostics", clean->count(), 0)
+        r->expectString("(if any, they were)", clean->render(), "")
+
+        r->beginSection("validate: types")
+        r->expectString("an unknown type", k->only(one("CLASS Bad\nATTRIBUTE strng code\n")), "2:11 ORG201 'strng' is not a .def type")
+        r->expectString("a length on a type that takes none", k->only(one("CLASS Bad\nATTRIBUTE long[8] n\n")), "2:11 ORG202 'long' takes no length")
+        r->expectString("binary takes a length; blob none", k->only(one("CLASS Bad\nATTRIBUTE binary[16] key\nATTRIBUTE blob b\n")), "0 diagnostics: ")
+        r->expectString("every type of the map", k->only(one("CLASS Bad\nATTRIBUTE string[8] a\nATTRIBUTE wstring[8] b\nATTRIBUTE text c\nATTRIBUTE int d\nATTRIBUTE long e\nATTRIBUTE double f\nATTRIBUTE boolean g\nATTRIBUTE date h\nATTRIBUTE oidval i\nATTRIBUTE binary[4] j\nATTRIBUTE blob l\n")), "0 diagnostics: ")
+        ORGenerator::Diagnostics two := one("CLASS Bad\nATTRIBUTE strng a\nATTRIBUTE date[3] b\n")
+        r->expectInt("every type error in a file is reported", two->count(), 2)
+
+        r->beginSection("validate: names are not checked (Brian, 2026-11-17)")
+        r->expectString("a relationship to a class with no .def", k->only(one("CLASS Bad\nRELATIONSHIP ONE FlightLege leg\n")), "0 diagnostics: ")
+        r->expectString("a PARENT with no .def", k->only(one("CLASS Bad\nPARENT Nobody\n")), "0 diagnostics: ")
+        r->expectString("a field name that is a C++ keyword", k->only(one("CLASS Bad\nATTRIBUTE string delete\n")), "0 diagnostics: ")
+    }
+}

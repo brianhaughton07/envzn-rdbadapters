@@ -1,0 +1,95 @@
+// TestPersonRep.ev — a Rep written the way ORGenerator will emit one: two columns,
+// `name` (0) and `age` (1), over the table `person`.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS TestPersonRep EXTENDS ORMapping::ManagedRep {
+    PRIVATE String name
+    PRIVATE int64 age
+
+    INIT() {
+        SUPER(2)
+        .name = ""
+        .age = 0
+    }
+
+    METHOD name() RETURNS String { RETURN (.name) }
+    METHOD age() RETURNS int64 { RETURN (.age) }
+
+    MODIFY METHOD setName(REFERENCE String n) {
+        .name := DUPLICATE n
+        markDirty(0)
+    }
+
+    MODIFY METHOD setAge(int64 a) {
+        .age = a
+        markDirty(1)
+    }
+
+    /// For a load: the row's values, with no dirty marks.
+    MODIFY METHOD fill(REFERENCE String n, int64 a) {
+        .name := DUPLICATE n
+        .age = a
+    }
+
+    OVERRIDE METHOD typeName() RETURNS String { RETURN ("TestPerson") }
+
+    OVERRIDE METHOD copyRep() RETURNS TestPersonRep {
+        TestPersonRep copy := CREATE TestPersonRep()
+        copy->fill(.name, .age)
+        RETURN (copy)
+    }
+
+    OVERRIDE METHOD insertSql() RETURNS String {
+        RETURN ("INSERT INTO person (oid, version, name, age) VALUES (?, ?, ?, ?)")
+    }
+
+    OVERRIDE METHOD bindInsert(MUTABLE REFERENCE SQLite::Statement q) RETURNS STATUS {
+        binary[] key = .oidval->toBytes()
+        SQLite::DBString n := .name INTO SQLite::DBString
+        IF q->bindBlob(1, key) IS FAILURE THEN { RETURN (FAILURE("bind oid")) }
+        IF q->bindInt64(2, rowVersion()) IS FAILURE THEN { RETURN (FAILURE("bind version")) }
+        IF q->bindText(3, n) IS FAILURE THEN { RETURN (FAILURE("bind name")) }
+        IF q->bindInt64(4, .age) IS FAILURE THEN { RETURN (FAILURE("bind age")) }
+        RETURN (SUCCESS)
+    }
+
+    /// Only the dirty columns.
+    OVERRIDE METHOD updateSql() RETURNS String {
+        DynamicString sql := CREATE DynamicString("UPDATE person SET version = version + 1")
+        IF isColumnDirty(0) THEN { IF sql->append(", name = ?") IS FAILURE THEN { UNREACHABLE! } }
+        IF isColumnDirty(1) THEN { IF sql->append(", age = ?") IS FAILURE THEN { UNREACHABLE! } }
+        IF sql->append(" WHERE oid = ? AND version = ?") IS FAILURE THEN { UNREACHABLE! }
+        RETURN (sql->toString())
+    }
+
+    OVERRIDE METHOD bindUpdate(MUTABLE REFERENCE SQLite::Statement q) RETURNS STATUS {
+        int32 at = 1
+        SQLite::DBString n := .name INTO SQLite::DBString
+        IF isColumnDirty(0) THEN {
+            IF q->bindText(at, n) IS FAILURE THEN { RETURN (FAILURE("bind name")) }
+            at = at + 1
+        }
+        IF isColumnDirty(1) THEN {
+            IF q->bindInt64(at, .age) IS FAILURE THEN { RETURN (FAILURE("bind age")) }
+            at = at + 1
+        }
+        binary[] key = .oidval->toBytes()
+        IF q->bindBlob(at, key) IS FAILURE THEN { RETURN (FAILURE("bind oid")) }
+        IF q->bindInt64(at + 1, rowVersion()) IS FAILURE THEN { RETURN (FAILURE("bind version")) }
+        RETURN (SUCCESS)
+    }
+
+    OVERRIDE METHOD deleteSql() RETURNS String { RETURN ("DELETE FROM person WHERE oid = ? AND version = ?") }
+
+    OVERRIDE METHOD bindDelete(MUTABLE REFERENCE SQLite::Statement q) RETURNS STATUS {
+        binary[] key = .oidval->toBytes()
+        IF q->bindBlob(1, key) IS FAILURE THEN { RETURN (FAILURE("bind oid")) }
+        IF q->bindInt64(2, rowVersion()) IS FAILURE THEN { RETURN (FAILURE("bind version")) }
+        RETURN (SUCCESS)
+    }
+}

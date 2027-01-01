@@ -1,0 +1,170 @@
+// Savepoints.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// V2 Phase 2 — savepoints, on Database: savepoint(name), releaseSavepoint(name)
+// and rollbackToSavepoint(name). A savepoint outside a transaction opens one;
+// ROLLBACK TO keeps the savepoint; a released or rolled-past savepoint is gone;
+// any name is quoted as an identifier, so no name can change the SQL. Refusals
+// are checked by message: a bare STATUS's code can't be read until gh #466.
+CLASS Savepoints {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("V2 savepoints: a savepoint outside BEGIN is a transaction")
+        SQLite::Database db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", db->connect())
+        r->expectBool("the table", runs(db, "CREATE TABLE t (v INTEGER)"), TRUE)
+        r->expectBool("no transaction to start", db->inTransaction(), FALSE)
+        r->expectStatusSuccess("savepoint(sp)", db->savepoint(text("sp")))
+        r->expectBool("a savepoint opens a transaction", db->inTransaction(), TRUE)
+        r->expectString("beginTransaction() inside it is refused", messageOf(db->beginTransaction()), "a transaction is already open; nest with savepoint()")
+        r->expectBool("insert 1", runs(db, "INSERT INTO t VALUES (1)"), TRUE)
+        r->expectStatusSuccess("rollbackToSavepoint(sp)", db->rollbackToSavepoint(text("sp")))
+        r->expectInt("the insert is undone", count(db, "SELECT count(*) FROM t"), 0)
+        r->expectBool("ROLLBACK TO leaves the transaction open", db->inTransaction(), TRUE)
+        r->expectBool("insert 2 after the rollback", runs(db, "INSERT INTO t VALUES (2)"), TRUE)
+        r->expectStatusSuccess("sp is still there to release", db->releaseSavepoint(text("sp")))
+        r->expectBool("releasing the outermost savepoint ends the transaction", db->inTransaction(), FALSE)
+        r->expectInt("and commits what followed the rollback", count(db, "SELECT count(*) FROM t WHERE v = 2"), 1)
+        r->expectInt("but not what it undid", count(db, "SELECT count(*) FROM t WHERE v = 1"), 0)
+
+        r->beginSection("V2 savepoints: nested inside BEGIN")
+        r->expectBool("empty the table", runs(db, "DELETE FROM t"), TRUE)
+        r->expectStatusSuccess("beginTransaction()", db->beginTransaction())
+        r->expectBool("insert 10", runs(db, "INSERT INTO t VALUES (10)"), TRUE)
+        r->expectStatusSuccess("savepoint(outer)", db->savepoint(text("outer")))
+        r->expectBool("insert 20", runs(db, "INSERT INTO t VALUES (20)"), TRUE)
+        r->expectStatusSuccess("savepoint(inner)", db->savepoint(text("inner")))
+        r->expectBool("insert 30", runs(db, "INSERT INTO t VALUES (30)"), TRUE)
+        r->expectStatusSuccess("rollbackToSavepoint(inner)", db->rollbackToSavepoint(text("inner")))
+        r->expectInt("30 is undone, 10 and 20 stay", count(db, "SELECT count(*) FROM t"), 2)
+        r->expectStatusSuccess("rollbackToSavepoint(outer)", db->rollbackToSavepoint(text("outer")))
+        r->expectInt("20 is undone, 10 stays", count(db, "SELECT count(*) FROM t"), 1)
+        r->expectString("rolling back to outer removed inner", messageOf(db->releaseSavepoint(text("inner"))), "no such savepoint: inner")
+        r->expectStatusSuccess("releaseSavepoint(outer)", db->releaseSavepoint(text("outer")))
+        r->expectBool("BEGIN's transaction outlives its savepoints", db->inTransaction(), TRUE)
+        r->expectStatusSuccess("commitTransaction()", db->commitTransaction())
+        r->expectBool("committed", db->inTransaction(), FALSE)
+        r->expectInt("10 is committed", count(db, "SELECT count(*) FROM t WHERE v = 10"), 1)
+
+        r->expectStatusSuccess("beginTransaction() again", db->beginTransaction())
+        r->expectStatusSuccess("savepoint(a)", db->savepoint(text("a")))
+        r->expectBool("insert 40", runs(db, "INSERT INTO t VALUES (40)"), TRUE)
+        r->expectStatusSuccess("rollbackTransaction() with a savepoint open", db->rollbackTransaction())
+        r->expectBool("rolled back", db->inTransaction(), FALSE)
+        r->expectInt("40 is gone", count(db, "SELECT count(*) FROM t WHERE v = 40"), 0)
+        r->expectString("the savepoint went with it", messageOf(db->releaseSavepoint(text("a"))), "no such savepoint: a")
+
+        r->beginSection("V2 savepoints: releasing an outer savepoint releases the inner ones")
+        r->expectStatusSuccess("savepoint(a)", db->savepoint(text("a")))
+        r->expectStatusSuccess("savepoint(b)", db->savepoint(text("b")))
+        r->expectBool("insert 50", runs(db, "INSERT INTO t VALUES (50)"), TRUE)
+        r->expectStatusSuccess("releaseSavepoint(a)", db->releaseSavepoint(text("a")))
+        r->expectBool("the transaction is over", db->inTransaction(), FALSE)
+        r->expectInt("50 is committed", count(db, "SELECT count(*) FROM t WHERE v = 50"), 1)
+        r->expectString("b was released with a", messageOf(db->releaseSavepoint(text("b"))), "no such savepoint: b")
+
+        r->beginSection("V2 savepoints: a repeated name refers to the newest")
+        r->expectStatusSuccess("savepoint(d)", db->savepoint(text("d")))
+        r->expectStatusSuccess("savepoint(d) again", db->savepoint(text("d")))
+        r->expectStatusSuccess("release the newest d", db->releaseSavepoint(text("d")))
+        r->expectBool("the older d still holds the transaction", db->inTransaction(), TRUE)
+        r->expectStatusSuccess("release the older d", db->releaseSavepoint(text("d")))
+        r->expectBool("now it is over", db->inTransaction(), FALSE)
+
+        r->beginSection("V2 savepoints: any name is quoted as an identifier")
+        r->expectStatusSuccess("savepoint(Mixed)", db->savepoint(text("Mixed")))
+        r->expectStatusSuccess("names match without regard to case", db->releaseSavepoint(text("mixed")))
+        r->expectStatusSuccess("a name with a double quote", db->savepoint(text("a\"b")))
+        r->expectStatusSuccess("a name with a single quote", db->savepoint(text("it's")))
+        r->expectStatusSuccess("a name with spaces", db->savepoint(text("two words")))
+        r->expectStatusSuccess("a non-ASCII name", db->savepoint(text("Zoë €")))
+        r->expectStatusSuccess("a keyword as a name", db->savepoint(text("SELECT")))
+        r->expectStatusSuccess("a name that tries to end the statement", db->savepoint(text("x\"; DROP TABLE t; --")))
+        r->expectInt("the table survives it", count(db, "SELECT count(*) FROM sqlite_schema WHERE name = 't'"), 1)
+        r->expectStatusSuccess("rollbackToSavepoint of that name", db->rollbackToSavepoint(text("x\"; DROP TABLE t; --")))
+        r->expectStatusSuccess("release the keyword", db->releaseSavepoint(text("SELECT")))
+        r->expectStatusSuccess("release the non-ASCII name", db->releaseSavepoint(text("Zoë €")))
+        r->expectStatusSuccess("release the spaced name", db->releaseSavepoint(text("two words")))
+        r->expectStatusSuccess("release the single-quoted name", db->releaseSavepoint(text("it's")))
+        r->expectBool("a\"b still holds the transaction", db->inTransaction(), TRUE)
+        r->expectStatusSuccess("release the double-quoted name", db->releaseSavepoint(text("a\"b")))
+        r->expectBool("every savepoint is released", db->inTransaction(), FALSE)
+
+        r->beginSection("V2 savepoints: refusals are recoverable FAILUREs")
+                r->expectString("releasing an unknown name is sqlite3's refusal", messageOf(db->releaseSavepoint(text("nosuch"))), "no such savepoint: nosuch")
+        r->expectString("so is rolling back to one", messageOf(db->rollbackToSavepoint(text("nosuch"))), "no such savepoint: nosuch")
+        r->expectBool("a refusal opens no transaction", db->inTransaction(), FALSE)
+        r->expectString("an empty name is refused", messageOf(db->savepoint(CREATE SQLite::DBString())), "a savepoint needs a name")
+        r->expectString("so is an empty name to release", messageOf(db->releaseSavepoint(CREATE SQLite::DBString())), "a savepoint needs a name")
+        r->expectString("and to roll back to", messageOf(db->rollbackToSavepoint(CREATE SQLite::DBString())), "a savepoint needs a name")
+        char8[] nul = CREATE(3)
+        nul[nul.length] = 0x61 INTO char8
+        nul[nul.length] = 0x00 INTO char8
+        nul[nul.length] = 0x62 INTO char8
+        SQLite::DBString withNul := CREATE SQLite::DBString(nul)
+        r->expectString("a name holding a NUL is refused", messageOf(db->savepoint(withNul)), "a savepoint name cannot hold a NUL")
+        r->expectBool("and opens no transaction", db->inTransaction(), FALSE)
+        r->expectStatusSuccess("close()", db->close())
+        r->expectStatusFailure("savepoint() after close() fails", db->savepoint(text("late")))
+        SQLite::Database never := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusFailure("savepoint() before connect() fails", never->savepoint(text("early")))
+        r->expectStatusFailure("releaseSavepoint() before connect() fails", never->releaseSavepoint(text("early")))
+        r->expectStatusFailure("rollbackToSavepoint() before connect() fails", never->rollbackToSavepoint(text("early")))
+
+        r->beginSection("V2 savepoints: close() rolls back an open savepoint")
+        String file = "/tmp/envzn_sqlite_savepoints.db"
+        SQLite::Database disk := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE_CREATE)
+        r->expectStatusSuccess("connect() a file", disk->connect())
+        r->expectBool("a fresh table", runs(disk, "DROP TABLE IF EXISTS kept; CREATE TABLE kept (v INTEGER)"), TRUE)
+        r->expectStatusSuccess("savepoint(open)", disk->savepoint(text("open")))
+        r->expectBool("insert 1", runs(disk, "INSERT INTO kept VALUES (1)"), TRUE)
+        r->expectStatusSuccess("close() with the savepoint open", disk->close())
+        SQLite::Database again := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE)
+        r->expectStatusSuccess("reopen", again->connect())
+        r->expectInt("the insert was rolled back", count(again, "SELECT count(*) FROM kept"), 0)
+        r->expectBool("drop the table", runs(again, "DROP TABLE kept"), TRUE)
+        r->expectStatusSuccess("close() the reopened file", again->close())
+    }
+
+    /// The message a STATUS carries: "" for SUCCESS.
+    METHOD messageOf(STATUS s) RETURNS String {
+        String text = ""
+        MATCH s {
+            WHEN SUCCESS: { text = "" }
+            WHEN PARTIAL_SUCCESS(m): { text := m }
+            WHEN FAILURE(m): { text := m }
+        }
+        RETURN (text)
+    }
+
+    METHOD text(REFERENCE String s) RETURNS SQLite::DBString {
+        SQLite::DBString d := s INTO SQLite::DBString
+        RETURN (d)
+    }
+
+    METHOD runs(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        IF db->exec(text(sql)) THEN { ok = TRUE }
+        RETURN (ok)
+    }
+
+    /// The first column of the first row of `sql` as an int64, -1 if there is none.
+    METHOD count(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS int64 {
+        int64 n = -1
+        SQLite::Statement q := CREATE SQLite::Statement()
+        IF db->prepare(text(sql)) THEN { q := $= }
+        boolean more = FALSE
+        IF q->step() THEN { more = $= }
+        IF more THEN {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+            IF row->getInt64(0) THEN { n = $= }
+        }
+        RETURN (n)
+    }
+}

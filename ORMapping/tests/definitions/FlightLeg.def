@@ -1,0 +1,9 @@
+CLASS FlightLeg
+MANDATORY RELATIONSHIP ONE Location origin
+MANDATORY RELATIONSHIP ONE Location destination
+RELATIONSHIP ONE Aircraft aircraft            // Aircraft ↔ FlightLeg, held on the leg
+ATTRIBUTE date departure
+ATTRIBUTE date wheelsUp
+ATTRIBUTE date wheelsDown
+ATTRIBUTE date arrival
+INDEX departure

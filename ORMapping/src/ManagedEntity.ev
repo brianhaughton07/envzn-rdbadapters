@@ -1,0 +1,163 @@
+// ManagedEntity.ev — the base of every generated entity (ormapping-design.md §3.2–§3.6).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// An entity is a name for its row: it holds the row's identity and nothing of the data,
+/// which lives in a Session's Cache and is reached through a Transaction (`tx->lendAs[R]`).
+/// A new entity is transient until `tx->add()`: it owns its Rep, and its accessors need no
+/// transaction. That Rep is held by the generated subclass, typed as its own class, and handed
+/// over at `tx->add()` through `release()`; from then on the entity owns no Rep at all. A
+/// plain class, not ABSTRACT: every method has a working default.
+///
+/// Entities go in collections and are copied with `DUPLICATE` (Brian, 2026-11-17). Equality
+/// and the hash are by identity: two entities naming one row are equal. A transient entity has
+/// no identity yet, so it equals nothing, orders before nothing, and hashes to 0. A clone of a
+/// managed entity is a second name for the same row; a generated entity overrides `clone()` so
+/// a clone of a transient one is a second, independent new object with a copy of the data.
+CLASS ManagedEntity IMPLEMENTS Cloneable, Equatable OF ManagedEntity, Comparable OF ManagedEntity, Hashable {
+    // The identity of the row this entity names: null while transient, the session-local
+    // key from `tx->add()` on, or a minted identity for an entity created naming a row.
+    PROTECTED ObjectIdentity oid
+
+    /// Creates a new entity, with no identity yet.
+    INIT() { .oid := CREATE ObjectIdentity() }
+
+    /// Creates a name for the existing row `id`.
+    INIT(ObjectIdentity id) { .oid := id }
+
+    /// Returns the row's identity.
+    ///
+    /// A session-local key once added and until it is inserted, and still that key afterwards
+    /// (`tx->resolve()` maps it). Null while transient.
+    ///
+    /// Fails:   never.
+    METHOD identity() RETURNS ObjectIdentity { RETURN (.oid) }
+
+    /// Returns the entity's name, for messages: "Person". A generated entity overrides it.
+    ///
+    /// Returns: "object" here.
+    /// Fails:   never.
+    METHOD typeName() RETURNS String { RETURN ("object") }
+
+    /// Whether other names the same row: equal identities, neither entity transient.
+    ///
+    /// Identities are compared as they are held: an entity added in a Session keeps its
+    /// session-local key, so it does not equal an entity loaded for the same row.
+    ///
+    /// Fails:   never.
+    METHOD equals(REFERENCE ManagedEntity other) RETURNS boolean {
+        IF isTransient() OR other->isTransient() THEN { RETURN (FALSE) }
+        ObjectIdentity mine := .oid->clone()
+        RETURN (mine->equals(other->identity()))
+    }
+
+    /// Whether this entity's identity orders before other's.
+    ///
+    /// Ordered by identity, so entities can go in a `Set` or key a `Dictionary`. FALSE when
+    /// either is transient.
+    ///
+    /// Fails:   never.
+    METHOD isLessThan(REFERENCE ManagedEntity other) RETURNS boolean {
+        IF isTransient() OR other->isTransient() THEN { RETURN (FALSE) }
+        ObjectIdentity mine := .oid->clone()
+        RETURN (mine->isLessThan(other->identity()))
+    }
+
+    /// Returns the identity's hash; 0 for a transient entity.
+    ///
+    /// Fails:   never.
+    METHOD hash() RETURNS uint64 {
+        IF isTransient() THEN { RETURN (0) }
+        RETURN (.oid->hash())
+    }
+
+    /// Returns a second name for the same row.
+    ///
+    /// A generated entity overrides it to return its own type, and to copy the data of a
+    /// transient one.
+    ///
+    /// Fails:   never.
+    METHOD clone() RETURNS ManagedEntity {
+        ObjectIdentity id := .oid->clone()        // WORKAROUND gh #515
+        ManagedEntity name := CREATE ManagedEntity(id)
+        RETURN (name)
+    }
+
+    // ── the original's four (§3.6) ──
+
+    /// Whether it was never added to a Session: it owns its own Rep.
+    ///
+    /// A generated entity overrides it.
+    ///
+    /// Returns: FALSE here.
+    /// Fails:   never.
+    METHOD isTransient() RETURNS boolean { RETURN (FALSE) }
+
+    /// Whether it names an inserted row: its identity is a minted one.
+    ///
+    /// An entity added in a Session keeps its session-local key after the insert, so it stays
+    /// FALSE; an entity loaded or created naming a row is TRUE.
+    ///
+    /// Fails:   never.
+    METHOD isPersistent() RETURNS boolean { RETURN (.oid->isMinted()) }
+
+    /// Whether it is only a name, as the original's Proxy was: its data, if loaded, is in a
+    /// Session.
+    ///
+    /// Returns: NOT `isTransient()`.
+    /// Fails:   never.
+    METHOD isProxy() RETURNS boolean { RETURN (NOT isTransient()) }
+
+    /// Whether its Rep is in that Session's Cache.
+    ///
+    /// Fails:   never.
+    METHOD isLocal(REFERENCE Session s) RETURNS boolean {
+        ObjectIdentity id := .oid->clone()        // WORKAROUND gh #515: a field can't be passed as a value-class argument
+        RETURN (s->holds(id))
+    }
+
+    // ── hooks (§3.5): empty here; a hand-written entity overrides any of them ──
+
+    /// Called by a generated load before it reads the entity's row; does nothing here.
+    ///
+    /// Fails:   never.
+    METHOD willLoad() { }
+
+    /// Called by a generated load after its Rep is in the Session; does nothing here.
+    ///
+    /// Fails:   never.
+    METHOD didLoad() { }
+
+    /// Called by a generated setter before it changes the Rep; does nothing here.
+    ///
+    /// Fails:   never.
+    METHOD willSave() { }
+
+    /// Called by a generated setter after it changes the Rep; does nothing here.
+    ///
+    /// Fails:   never.
+    METHOD didSave() { }
+
+    /// Called by `tx->remove()` before the row is marked for deletion; does nothing here.
+    ///
+    /// Fails:   never.
+    METHOD willDelete() { }
+
+    /// Hands over the Rep a transient entity owns, for `tx->add()`, and names the entity by
+    /// `key`.
+    ///
+    /// From then on the Session's Cache owns the Rep. A generated entity overrides it to move
+    /// out its own Rep (a Rep of its class is a ManagedRep, so nothing narrows); here, with no
+    /// Rep to give, it is the FAILURE.
+    ///
+    /// Fails:   STATUS FAILURE ("<type> is not transient: only a transient object can be
+    ///          added") here, always.
+    MODIFY METHOD release(ObjectIdentity key) RETURNS (ManagedRep rep | STATUS status) {
+        status = FAILURE(("$1 is not transient: only a transient object can be added")->format(typeName()))
+        RETURN (status)
+    }
+}

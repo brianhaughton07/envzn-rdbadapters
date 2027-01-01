@@ -1,0 +1,11 @@
+// Not aviation: every type the reference model doesn't use, and two MANY links.
+CLASS Gadget
+REQUIRED ATTRIBUTE wstring[32] label
+ATTRIBUTE int count
+ATTRIBUTE long serial
+ATTRIBUTE double weight
+ATTRIBUTE binary[16] key
+ATTRIBUTE blob image
+ATTRIBUTE oidval tag
+RELATIONSHIP MANY Location sites
+RELATIONSHIP MANY Aircraft fleet

@@ -1,0 +1,417 @@
+// Cache.ev — a Session's Reps and its transaction state (ormapping-design.md §5.1, §5.2, §5.4).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// Owned by one Session and used by one task, so its monitor is never contended. SHARED only
+/// because that is the one way a Transaction can keep a link that changes it (E1115 forbids a
+/// MUTABLE REFERENCE field). It holds:
+/// - every Rep the Session has loaded or been given, in one map: a minted identity for a row,
+///   a session-local key for a new object, and an alias from each local key to the identity
+///   its insert minted;
+/// - the level stack: each level's markers (its start, then its savepoints), with the SQL name
+///   and the developer's label of each, and every label used this transaction;
+/// - a journal of the keys lent for writing, added or removed, so a rollback knows which Reps
+///   changed after its marker. Those are dropped, and reload when next used: no before-images.
+SHARED CLASS Cache IMPLEMENTS Shareable {
+    // Every Rep, keyed by its minted identity or, until inserted, its session-local key.
+    PRIVATE OIDKeyedDictionary[ManagedRep] reps
+    // The keys lent for writing, added or removed this transaction, in order; may repeat.
+    PRIVATE uint128[] journal
+    // Each marker's level, oldest first; markers are parallel across the four mark arrays.
+    PRIVATE int32[] markLevel
+    // Each marker's position in the journal when it was set.
+    PRIVATE int64[] markAt
+    // Each marker's SQL savepoint name, "orm_L<level>_<seq>".
+    PRIVATE String[] markName
+    // Each marker's developer label; "" for a level's start or an unlabelled savepoint.
+    PRIVATE String[] markLabel
+    // Every label used this transaction, even one since discarded; cleared at its end.
+    PRIVATE String[] usedLabels
+    // The session-local keys that have been inserted; `aliasTo[i]` is what `aliasFrom[i]` became.
+    PRIVATE uint128[] aliasFrom
+    // The minted identities, parallel to `aliasFrom`.
+    PRIVATE uint128[] aliasTo
+    // The open transaction's depth; 0 when none is open.
+    PRIVATE int32 depth
+    // The last number used in a savepoint name; never reset, so names never repeat.
+    PRIVATE int32 seq
+    // The last session-local key handed out; never reset, so keys never repeat.
+    PRIVATE int64 nextLocal
+    // Whether the owning Session has been opened.
+    PRIVATE boolean opened
+
+    /// Creates an empty, unopened Cache with no transaction.
+    INIT() {
+        .reps := CREATE OIDKeyedDictionary[ManagedRep]()
+        .journal := CREATE uint128[](0)
+        .markLevel := CREATE int32[](0)
+        .markAt := CREATE int64[](0)
+        .markName := CREATE String[](0)
+        .markLabel := CREATE String[](0)
+        .usedLabels := CREATE String[](0)
+        .aliasFrom := CREATE uint128[](0)
+        .aliasTo := CREATE uint128[](0)
+        .depth = 0
+        .seq = 0
+        .nextLocal = 0
+        .opened = FALSE
+    }
+
+    /// Whether the owning Session has been opened.
+    ///
+    /// Fails:   never.
+    METHOD isOpen() RETURNS boolean { RETURN (.opened) }
+
+    /// Returns how many Reps the Cache holds.
+    ///
+    /// Fails:   never.
+    METHOD size() RETURNS int64 { RETURN (.reps->size()) }
+
+    /// Returns the open transaction's depth; 0 when none is open.
+    ///
+    /// Fails:   never.
+    METHOD level() RETURNS int32 { RETURN (.depth) }
+
+    /// Returns a session-local key mapped to the identity its insert minted; any other key as
+    /// is.
+    ///
+    /// A session-local key not yet inserted is returned unchanged.
+    ///
+    /// Cost:    O(n) in the aliases recorded.
+    /// Fails:   never.
+    METHOD resolve(ObjectIdentity id) RETURNS ObjectIdentity {
+        IF id->isSessionLocal() THEN {
+            FOR (int64 i = 0; i < .aliasFrom.length; i++) {
+                IF .aliasFrom[i] == id.oid THEN {
+                    ObjectIdentity minted := CREATE ObjectIdentity(.aliasTo[i])
+                    RETURN (minted)
+                }
+            }
+        }
+        RETURN (id)
+    }
+
+    /// Whether the Rep of `id`, resolved through the aliases, is in the Cache.
+    ///
+    /// Cost:    O(n) in the aliases recorded.
+    /// Fails:   never.
+    METHOD holds(ObjectIdentity id) RETURNS boolean {
+        ObjectIdentity key := resolve(id)
+        RETURN (.reps->contains(key))
+    }
+
+    /// Marks the Cache open; opening it again changes nothing.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD open() { .opened = TRUE }
+
+    /// Returns a copy of the aliases, for the flush to hand each Rep.
+    ///
+    /// Cost:    O(n) in the aliases recorded.
+    /// Fails:   never.
+    INTERNAL METHOD aliases() RETURNS AliasMap {
+        AliasMap map := CREATE AliasMap()
+        FOR (int64 i = 0; i < .aliasFrom.length; i++) { map->put(.aliasFrom[i], .aliasTo[i]) }
+        RETURN (map)
+    }
+
+    // ── Reps ──
+
+    /// Lends the Rep of `id`, resolved through the aliases, to read or, `forWrite`, to change.
+    ///
+    /// A lend for writing is journaled, so a rollback past this point drops the Rep. A Rep
+    /// deleted in this Session is refused.
+    ///
+    /// Fails:   STATUS FAILURE ("no such identity") when the Rep is not in the Cache;
+    ///          ("<type> was deleted in this Session") when it is marked REMOVED.
+    INTERNAL MODIFY METHOD lend(ObjectIdentity id, boolean forWrite) RETURNS (MUTABLE REFERENCE ManagedRep value | STATUS status) {
+        ObjectIdentity key := resolve(id)
+        IF .reps->lookup(key) THEN {
+            value =@ $RETURNED
+            IF value->isRemoved() THEN {
+                status = FAILURE(("$1 was deleted in this Session")->format(value->typeName()))
+                RETURN (status)
+            }
+            IF forWrite THEN { .journal[.journal.length] = key.oid }
+            RETURN (value)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE) }
+        RETURN (status)
+    }
+
+    /// Lends the Rep under `key`, deleted or not, and journals nothing: for the flush.
+    ///
+    /// `key` is not resolved through the aliases.
+    ///
+    /// Fails:   STATUS FAILURE ("no such identity") when no Rep is under `key`.
+    INTERNAL MODIFY METHOD lendForFlush(ObjectIdentity key) RETURNS (MUTABLE REFERENCE ManagedRep value | STATUS status) {
+        IF .reps->lookup(key) THEN {
+            value =@ $RETURNED
+            RETURN (value)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE) }
+        RETURN (status)
+    }
+
+    /// Takes a Rep a generated load just read, under its minted identity.
+    ///
+    /// Not journaled: a rollback keeps it.
+    ///
+    /// Fails:   STATUS FAILURE ("only a loaded row can be adopted") when its identity is not
+    ///          minted; ("identity already present") when the Cache already holds that row,
+    ///          and `r` is then dropped.
+    INTERNAL MODIFY METHOD adopt(ManagedRep r) RETURNS STATUS {
+        ObjectIdentity key := r->identity()
+        IF NOT key->isMinted() THEN { RETURN (FAILURE("only a loaded row can be adopted")) }
+        RETURN (.reps->add(key, r))
+    }
+
+    /// Returns a fresh session-local key: 1, 2, 3, ... for the life of the Cache.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD allocateLocalKey() RETURNS ObjectIdentity {
+        .nextLocal = .nextLocal + 1
+        uint128 k = NumericUtilities.toUint64(.nextLocal)
+        ObjectIdentity key := CREATE ObjectIdentity(k)
+        RETURN (key)
+    }
+
+    /// Takes a newly added Rep under its session-local key, NEW and journaled.
+    ///
+    /// Fails:   STATUS FAILURE ("the session-local key is already in use") when `key` is
+    ///          already in the Cache; `r` is then dropped.
+    INTERNAL MODIFY METHOD addNew(ManagedRep r, ObjectIdentity key) RETURNS STATUS {
+        r->becomeNew(key)
+        IF .reps->add(key, r) IS FAILURE THEN { RETURN (FAILURE("the session-local key is already in use")) }
+        .journal[.journal.length] = key.oid
+        RETURN (SUCCESS)
+    }
+
+    /// Marks the Rep of `id`, resolved through the aliases, REMOVED, and journals it.
+    ///
+    /// Its DELETE runs at the next flush.
+    ///
+    /// Fails:   STATUS FAILURE ("no such identity") when the Rep is not in the Cache.
+    INTERNAL MODIFY METHOD markRemoved(ObjectIdentity id) RETURNS STATUS {
+        ObjectIdentity key := resolve(id)
+        IF .reps->lookup(key) THEN {
+            MUTABLE REFERENCE ManagedRep r =@ $RETURNED
+            r->becomeRemoved()
+        }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        .journal[.journal.length] = key.oid
+        RETURN (SUCCESS)
+    }
+
+    /// Returns the keys of every Rep the flush must write: new, dirty, or removed.
+    ///
+    /// Cost:    O(capacity + Reps × columns).
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD pending() RETURNS uint128[] {
+        uint128[] keys = CREATE(0)
+        FOR (int64 s = 0; s < .reps->capacity(); s++) {
+            IF .reps->isLive(s) THEN {
+                IF .reps->atSlot(s) THEN {
+                    MUTABLE REFERENCE ManagedRep r =@ $RETURNED
+                    IF r->isNew() OR r->isRemoved() OR r->isDirty() THEN {
+                        ObjectIdentity k := .reps->keyAt(s)
+                        keys[keys.length] = k.oid
+                    }
+                }
+            }
+        }
+        RETURN (keys)
+    }
+
+    /// Moves a new Rep from its session-local key to its minted identity, which the alias
+    /// records and the journal follows.
+    ///
+    /// Cost:    O(journal).
+    /// Fails:   STATUS FAILURE ("no such identity") when no Rep is under `local`; ("the minted
+    ///          identity is already in this Session") when `minted` is taken, and the Rep,
+    ///          already taken from `local`, is then dropped.
+    INTERNAL MODIFY METHOD rekey(ObjectIdentity local, ObjectIdentity minted) RETURNS STATUS {
+        IF .reps->take(local) THEN {
+            ManagedRep r := $RETURNED
+            IF .reps->add(minted, r) IS FAILURE THEN { RETURN (FAILURE("the minted identity is already in this Session")) }
+        }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        .aliasFrom[.aliasFrom.length] = local.oid
+        .aliasTo[.aliasTo.length] = minted.oid
+        FOR (int64 i = 0; i < .journal.length; i++) {
+            IF .journal[i] == local.oid THEN { .journal[i] = minted.oid }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Drops the Rep under `key`, after its DELETE.
+    ///
+    /// Expects: a Rep is under `key`.
+    /// Fails:   PANIC (UNREACHABLE!) when no Rep is under `key`.
+    INTERNAL MODIFY METHOD drop(ObjectIdentity key) {
+        IF .reps->remove(key) IS FAILURE THEN { UNREACHABLE! }
+    }
+
+    // ── levels and markers ──
+
+    /// Opens a level and sets its start marker.
+    ///
+    /// Returns: the start's SQL savepoint name.
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD pushLevel() RETURNS String {
+        .depth = .depth + 1
+        String name := nextName()
+        pushMark(name, "")
+        RETURN (name)
+    }
+
+    /// Sets a savepoint marker on the current level, labelled `label` ("" for none).
+    ///
+    /// A label already used in this transaction, even one since discarded, PANICs; "" may
+    /// repeat.
+    ///
+    /// Expects: a level is open (level() > 0); nothing checks it.
+    /// Returns: its SQL savepoint name.
+    /// Fails:   PANIC SavepointError when `label` was already used in this transaction.
+    INTERNAL MODIFY METHOD pushSavepoint(REFERENCE String label) RETURNS String {
+        IF NOT label->equals("") THEN {
+            FOR (int64 i = 0; i < .usedLabels.length; i++) {
+                IF .usedLabels[i]->equals(label) THEN {
+                    PANIC SavepointError(("a savepoint named '$1' already exists in this transaction")->format(label))
+                }
+            }
+            .usedLabels[.usedLabels.length] := DUPLICATE label
+        }
+        String name := nextName()
+        pushMark(name, label)
+        RETURN (name)
+    }
+
+    /// Returns to a marker on the current level: the one labelled `label`, or with "" the
+    /// latest.
+    ///
+    /// Later markers are discarded and the Reps journaled after it dropped; the marker itself
+    /// stays. Their labels stay used.
+    ///
+    /// Expects: a level is open (level() > 0).
+    /// Returns: the marker's SQL savepoint name.
+    /// Fails:   PANIC SavepointError when no live marker is labelled `label`, or the one that
+    ///          is belongs to another level; PANIC IndexOutOfBoundsError for "" with no
+    ///          marker at all.
+    INTERNAL MODIFY METHOD rollbackTo(REFERENCE String label) RETURNS String {
+        int64 at = .markLevel.length - 1
+        IF NOT label->equals("") THEN {
+            at = -1
+            FOR (int64 i = .markLabel.length - 1; i >= 0; i--) {
+                IF (at < 0) AND (.markLabel[i]->equals(label)) THEN { at = i }
+            }
+            IF at < 0 THEN { PANIC SavepointError(("no savepoint named '$1'")->format(label)) }
+            IF .markLevel[at] != .depth THEN {
+                PANIC SavepointError(("savepoint '$1' is on level $2; this is level $3")->format(label, .markLevel[at], .depth))
+            }
+        }
+        dropMarksAbove(at)
+        invalidateFrom(.markAt[at])
+        RETURN (DUPLICATE .markName[at])
+    }
+
+    /// Ends the current level with its work kept.
+    ///
+    /// Ending level 1 empties the journal and the used labels.
+    ///
+    /// Expects: a level is open (level() > 0).
+    /// Returns: the level start's SQL savepoint name.
+    /// Fails:   PANIC IndexOutOfBoundsError when no level is open: there is no marker.
+    INTERNAL MODIFY METHOD commitLevel() RETURNS String {
+        int64 first = firstMarkOfLevel()
+        String start := DUPLICATE .markName[first]
+        dropMarksAbove(first - 1)
+        endLevel(FALSE)
+        RETURN (start)
+    }
+
+    /// Ends the current level with its work undone, back to its start.
+    ///
+    /// The Reps journaled since its start are dropped; ending level 1 drops every journaled
+    /// Rep and empties the used labels.
+    ///
+    /// Expects: a level is open (level() > 0).
+    /// Returns: the level start's SQL savepoint name.
+    /// Fails:   PANIC IndexOutOfBoundsError when no level is open: there is no marker.
+    INTERNAL MODIFY METHOD abandonLevel() RETURNS String {
+        int64 first = firstMarkOfLevel()
+        String start := DUPLICATE .markName[first]
+        invalidateFrom(.markAt[first])
+        dropMarksAbove(first - 1)
+        endLevel(TRUE)
+        RETURN (start)
+    }
+
+    /// Ends every level with all their work undone: a failed level-1 commit.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD abandonAll() {
+        WHILE .depth > 0 DO { String s := abandonLevel() }
+    }
+
+    /// Closes the current level; at level 1, drops every journaled Rep when `undone`, then
+    /// empties the journal and the used labels.
+    PRIVATE MODIFY METHOD endLevel(boolean undone) {
+        .depth = .depth - 1
+        IF .depth == 0 THEN {
+            IF undone THEN { invalidateFrom(0) }
+            WHILE .journal.length > 0 DO { uint128 k = .journal->remove(.journal.length - 1) }
+            WHILE .usedLabels.length > 0 DO { String l := .usedLabels->remove(.usedLabels.length - 1) }
+        }
+    }
+
+    /// Returns the next SQL savepoint name, "orm_L<depth>_<seq>".
+    PRIVATE MODIFY METHOD nextName() RETURNS String {
+        .seq = .seq + 1
+        String name := ("orm_L$1_$2")->format(.depth, .seq)
+        RETURN (name)
+    }
+
+    /// Records a marker on the current level at the journal's current end.
+    PRIVATE MODIFY METHOD pushMark(REFERENCE String name, REFERENCE String label) {
+        .markLevel[.markLevel.length] = .depth
+        .markAt[.markAt.length] = .journal.length
+        .markName[.markName.length] := DUPLICATE name
+        .markLabel[.markLabel.length] := DUPLICATE label
+    }
+
+    /// Discards every marker after index `keep`; -1 discards them all.
+    PRIVATE MODIFY METHOD dropMarksAbove(int64 keep) {
+        WHILE .markLevel.length - 1 > keep DO {
+            int32 l = .markLevel->remove(.markLevel.length - 1)
+            int64 a = .markAt->remove(.markAt.length - 1)
+            String n := .markName->remove(.markName.length - 1)
+            String b := .markLabel->remove(.markLabel.length - 1)
+        }
+    }
+
+    /// Returns the index of the current level's start marker; -1 when there are no markers.
+    PRIVATE METHOD firstMarkOfLevel() RETURNS int64 {
+        int64 i = .markLevel.length - 1
+        WHILE (i > 0) AND (.markLevel[i - 1] == .depth) DO { i = i - 1 }
+        RETURN (i)
+    }
+
+    /// Drops the Rep of every journal entry from `pos` on, and truncates the journal there.
+    PRIVATE MODIFY METHOD invalidateFrom(int64 pos) {
+        WHILE .journal.length > pos DO {
+            uint128 k = .journal->remove(.journal.length - 1)
+            ObjectIdentity key := CREATE ObjectIdentity(k)
+            IF .reps->remove(key) IS FAILURE THEN { }      // already dropped by an earlier entry
+        }
+    }
+
+    /// Returns "Cache", the Shareable kind name.
+    ///
+    /// Fails:   never.
+    METHOD shareableKind() RETURNS String { RETURN ("Cache") }
+}

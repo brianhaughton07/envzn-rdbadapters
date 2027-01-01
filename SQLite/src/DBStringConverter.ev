@@ -1,0 +1,48 @@
+// DBStringConverter.ev — the INTO conversions from String and ByteBuffer to DBString.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLite
+
+// The INTO conversions from the kernel's text and byte types to `DBString`. The
+// other direction is the methods `DBString->toString()` / `->toByteBuffer()`
+// (Brian, 2026-10-19). Each operator transcodes itself: one operator calling
+// another in this host resolves to the kernel's TextConverter (seen 2026-10-19).
+CONVERSIONS DBStringConverter {
+    /// Converts s to a DBString holding its UTF-8 encoding.
+    ///
+    /// Every String is valid text, so the encoding always succeeds; a NUL in s is
+    /// kept as a NUL unit.
+    ///
+    /// Cost:    O(n), two copies (String to ByteBuffer, then into the DBString).
+    /// Fails:   never.
+    OPERATOR INTO (FROM String s) RETURNS DBString {
+        ByteBuffer bb := s INTO ByteBuffer
+        REFERENCE binary[] bytes =@ bb->data()
+        char8[] utf8 = CREATE(bytes.length)
+        FOR (int64 i = 0; i < bytes.length; i++) {
+            utf8[utf8.length] = bytes[i] INTO char8
+        }
+        DBString result := CREATE(utf8)
+        RETURN (result)
+    }
+
+    /// Converts bb to a DBString holding its bytes unchanged.
+    ///
+    /// The bytes are not checked: bb need not be valid UTF-8 and may hold NULs.
+    /// Invalid UTF-8 surfaces later, as a FAILURE from `DBString->toString()`.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
+    OPERATOR INTO (FROM ByteBuffer bb) RETURNS DBString {
+        REFERENCE binary[] bytes =@ bb->data()
+        char8[] utf8 = CREATE(bytes.length)
+        FOR (int64 i = 0; i < bytes.length; i++) {
+            utf8[utf8.length] = bytes[i] INTO char8
+        }
+        DBString result := CREATE(utf8)
+        RETURN (result)
+    }
+}

@@ -1,0 +1,92 @@
+// Session.ev — one task's unit of work over a broker (ormapping-design.md §5.1, §5.2).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// A plain class: one per task, never shared. It holds the shared broker and owns its
+/// Cache, which starts empty at `open()` and is dropped at `close()`; nothing loaded in one
+/// Session is seen by another. It holds no transaction state of its own: that is in the
+/// Cache, which every Transaction on this Session links to.
+CLASS Session {
+    // The broker of this Session's name, shared with every other Session on it; the
+    // missing broker when no broker of that name is registered.
+    PRIVATE SHARED MUTABLE REFERENCE ORBroker broker
+    // The Reps and the transaction state; replaced by a fresh, unopened one at `close()`.
+    PRIVATE Cache cache
+    // The broker's name, as given to the INIT.
+    PRIVATE String name
+
+    /// Creates an unopened Session over the broker named `brokerName` in `m`.
+    ///
+    /// The broker is looked up by name here, inside the INIT, the one place the compiler can
+    /// prove the mapper (and so the broker) outlives this Session (E2). An unknown name is not
+    /// an error here: the Session links to the missing broker, and `open()` reports it.
+    INIT(MUTABLE REFERENCE ORMapper m, REFERENCE String brokerName) {
+        .broker =@ m->brokerFor(brokerName)
+        .cache := CREATE Cache()
+        .name := DUPLICATE brokerName
+    }
+
+    /// Opens the Session's Cache, ready for a Transaction.
+    ///
+    /// Opening an open Session again keeps its Cache as it is.
+    ///
+    /// Fails:   STATUS FAILURE ("no broker named '<name>'") when no broker of this Session's
+    ///          name is registered (the broker is not open).
+    MODIFY METHOD open() RETURNS STATUS {
+        IF NOT .broker->isOpen() THEN { RETURN (FAILURE(("no broker named '$1'")->format(.name))) }
+        .cache->open()
+        RETURN (SUCCESS)
+    }
+
+    /// Drops the Cache, and every Rep in it, for a fresh unopened one.
+    ///
+    /// Closing an unopened or already closed Session is SUCCESS. A Transaction created before
+    /// the close keeps its link to the old Cache (it is co-owned), not this Session's new one.
+    ///
+    /// Expects: no Transaction on this Session is used after the close.
+    /// Fails:   STATUS FAILURE while a transaction is open on this Session (level > 0).
+    MODIFY METHOD close() RETURNS STATUS {
+        IF .cache->level() > 0 THEN { RETURN (FAILURE("a transaction is still open on this Session")) }
+        .cache := CREATE Cache()
+        RETURN (SUCCESS)
+    }
+
+    /// Whether the Session is open: from a successful `open()` until `close()`.
+    ///
+    /// Fails:   never.
+    METHOD isOpen() RETURNS boolean { RETURN (.cache->isOpen()) }
+
+    /// Returns the name of the broker this Session was created for.
+    ///
+    /// Fails:   never.
+    METHOD brokerName() RETURNS String { RETURN (.name) }
+
+    /// Returns how many Reps the Cache holds.
+    ///
+    /// Fails:   never.
+    METHOD size() RETURNS int64 { RETURN (.cache->size()) }
+
+    /// Returns the open transaction's depth; 0 when none is open.
+    ///
+    /// Fails:   never.
+    METHOD level() RETURNS int32 { RETURN (.cache->level()) }
+
+    /// Whether the Rep of `id` is in this Session's Cache.
+    ///
+    /// A session-local key already inserted is followed to its minted identity.
+    ///
+    /// Fails:   never.
+    METHOD holds(ObjectIdentity id) RETURNS boolean { RETURN (.cache->holds(id)) }
+
+    /// Lends the Cache, for a Transaction's INIT to keep a shared link to.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD lendCache() RETURNS MUTABLE REFERENCE Cache {
+        MUTABLE REFERENCE Cache c =@ .cache
+        RETURN (c)
+    }
+}

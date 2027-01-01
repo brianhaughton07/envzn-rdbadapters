@@ -1,0 +1,42 @@
+// TestPersonMap.ev — the mapping functions ORGenerator will emit for TestPerson.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+NAMESPACE TestPersonMap {
+    METHOD createTable(MUTABLE REFERENCE ORMapping::ORBroker b) RETURNS STATUS {
+        RETURN (b->exec("CREATE TABLE person (oid BLOB PRIMARY KEY, version INTEGER NOT NULL, name TEXT, age INTEGER)"))
+    }
+
+    /// Reads the row into a new Rep, marked loaded at the row's version.
+    METHOD load(MUTABLE REFERENCE ORMapping::Transaction tx, ORMapping::ObjectIdentity id) RETURNS (TestPersonRep rep | STATUS status) {
+        SQLite::Statement q := CREATE SQLite::Statement()
+        IF tx->prepare("SELECT version, name, age FROM person WHERE oid = ?") THEN { q := $RETURNED }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+        binary[] key = id->toBytes()
+        IF q->bindBlob(1, key) IS FAILURE THEN { UNREACHABLE! }
+        boolean found = FALSE
+        IF q->step() THEN { found = $RETURNED }
+        IF NOT found THEN {
+            status = FAILURE("no such TestPerson")
+            RETURN (status)
+        }
+        SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+        int64 version = 0
+        int64 age = 0
+        String name = ""
+        IF row->getInt64(0) THEN { version = $RETURNED }
+        IF row->getText(1)->toString() THEN { name := $RETURNED }
+        IF row->getInt64(2) THEN { age = $RETURNED }
+        rep := CREATE TestPersonRep()
+        rep->fill(name, age)
+        rep->loaded(id, version)
+        RETURN (rep)
+    }
+}

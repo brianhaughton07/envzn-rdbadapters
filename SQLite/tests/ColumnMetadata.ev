@@ -1,0 +1,124 @@
+// ColumnMetadata.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// V2 Phase 1 — column metadata: each result column's declared type, source
+// table and source column, as sqlite3 reports them. A column with no source
+// (an expression, a CAST, a column declared with no type) reads as
+// EMPTY, as does an index that names no column. A scalar subquery is not an
+// expression to sqlite3 3.51: it reports the subquery's own column.
+CLASS ColumnMetadata {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("V2 column metadata: declared type, table and origin")
+        SQLite::Database db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", db->connect())
+        r->expectBool("the schema", runs(db, "CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT, size INTEGER, raw, price NUMERIC(10,2)); CREATE TABLE tags (file_id INTEGER, label VARCHAR(20)); INSERT INTO files VALUES (1, 'a', 10, x'00', 1.5); INSERT INTO tags VALUES (1, 'red'); CREATE VIEW named AS SELECT name AS who, size FROM files"), TRUE)
+
+        SQLite::Statement sel := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT name AS n, size, raw, 1+1, price, CAST(size AS TEXT), (SELECT label FROM tags) FROM files")) THEN { sel := $= }
+        r->expectInt("seven result columns", sel->columnCount(), 7)
+        r->expectString("decltype(0) is TEXT", shown(sel->columnDeclaredType(0)), "TEXT")
+        r->expectString("decltype(1) is INTEGER", shown(sel->columnDeclaredType(1)), "INTEGER")
+        r->expectString("decltype of an untyped column is EMPTY", shown(sel->columnDeclaredType(2)), "<EMPTY>")
+        r->expectString("decltype of an expression is EMPTY", shown(sel->columnDeclaredType(3)), "<EMPTY>")
+        r->expectString("decltype keeps its arguments", shown(sel->columnDeclaredType(4)), "NUMERIC(10,2)")
+        r->expectString("decltype of a CAST is EMPTY", shown(sel->columnDeclaredType(5)), "<EMPTY>")
+        r->expectString("a scalar subquery reports its inner column's type", shown(sel->columnDeclaredType(6)), "VARCHAR(20)")
+        r->expectString("table(0) is files", shown(sel->columnTableName(0)), "files")
+        r->expectString("table(1) is files", shown(sel->columnTableName(1)), "files")
+        r->expectString("table(2), untyped, is still files", shown(sel->columnTableName(2)), "files")
+        r->expectString("table of an expression is EMPTY", shown(sel->columnTableName(3)), "<EMPTY>")
+        r->expectString("table of a CAST is EMPTY", shown(sel->columnTableName(5)), "<EMPTY>")
+        r->expectString("a scalar subquery reports its inner table", shown(sel->columnTableName(6)), "tags")
+        r->expectString("and its inner column", shown(sel->columnOriginName(6)), "label")
+        r->expectString("origin(0) is name, not the alias n", shown(sel->columnOriginName(0)), "name")
+        r->expectString("columnName(0) is the alias n", shown(sel->columnName(0)), "n")
+        r->expectString("origin(1) is size", shown(sel->columnOriginName(1)), "size")
+        r->expectString("origin(2) is raw", shown(sel->columnOriginName(2)), "raw")
+        r->expectString("origin of an expression is EMPTY", shown(sel->columnOriginName(3)), "<EMPTY>")
+        r->expectString("origin(4) is price", shown(sel->columnOriginName(4)), "price")
+
+        r->beginSection("V2 column metadata: no such column is EMPTY")
+        r->expectString("decltype(-1)", shown(sel->columnDeclaredType(-1)), "<EMPTY>")
+        r->expectString("decltype(7)", shown(sel->columnDeclaredType(7)), "<EMPTY>")
+        r->expectString("table(-1)", shown(sel->columnTableName(-1)), "<EMPTY>")
+        r->expectString("table(7)", shown(sel->columnTableName(7)), "<EMPTY>")
+        r->expectString("origin(-1)", shown(sel->columnOriginName(-1)), "<EMPTY>")
+        r->expectString("origin(7)", shown(sel->columnOriginName(7)), "<EMPTY>")
+        SQLite::Statement ins := CREATE SQLite::Statement()
+        IF db->prepare(text("INSERT INTO tags VALUES (2, 'blue')")) THEN { ins := $= }
+        r->expectInt("an INSERT has no result columns", ins->columnCount(), 0)
+        r->expectString("so its decltype(0) is EMPTY", shown(ins->columnDeclaredType(0)), "<EMPTY>")
+        r->expectString("and its table(0) is EMPTY", shown(ins->columnTableName(0)), "<EMPTY>")
+        r->expectString("and its origin(0) is EMPTY", shown(ins->columnOriginName(0)), "<EMPTY>")
+
+        r->beginSection("V2 column metadata: it holds across step() and reset()")
+        r->expectBool("step() finds the row", advance(sel), TRUE)
+        r->expectString("decltype(0) on a row", shown(sel->columnDeclaredType(0)), "TEXT")
+        r->expectString("origin(4) on a row", shown(sel->columnOriginName(4)), "price")
+        r->expectBool("step() ends", advance(sel), FALSE)
+        r->expectString("table(1) after the last row", shown(sel->columnTableName(1)), "files")
+        r->expectStatusSuccess("reset()", sel->reset())
+        r->expectString("origin(0) after reset()", shown(sel->columnOriginName(0)), "name")
+
+        r->beginSection("V2 column metadata: joins, views and FROM subqueries resolve to the base table")
+        SQLite::Statement join := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT f.name, t.label FROM files f JOIN tags t ON t.file_id = f.id")) THEN { join := $= }
+        r->expectString("a join's first column is from files", shown(join->columnTableName(0)), "files")
+        r->expectString("a join's second column is from tags", shown(join->columnTableName(1)), "tags")
+        r->expectString("an alias f still names the table files", shown(join->columnOriginName(0)), "name")
+        r->expectString("VARCHAR(20) is reported as declared", shown(join->columnDeclaredType(1)), "VARCHAR(20)")
+        SQLite::Statement view := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT who, size FROM named")) THEN { view := $= }
+        r->expectString("a view's column comes from its base table", shown(view->columnTableName(0)), "files")
+        r->expectString("and from the base column, under the view's alias", shown(view->columnOriginName(0)), "name")
+        r->expectString("with the base column's type", shown(view->columnDeclaredType(0)), "TEXT")
+        SQLite::Statement sub := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT x FROM (SELECT size AS x FROM files)")) THEN { sub := $= }
+        r->expectString("a FROM subquery's column comes from files", shown(sub->columnTableName(0)), "files")
+        r->expectString("its origin is size", shown(sub->columnOriginName(0)), "size")
+        r->expectString("its type is INTEGER", shown(sub->columnDeclaredType(0)), "INTEGER")
+
+        r->beginSection("V2 column metadata: non-ASCII and quoted names round-trip")
+        r->expectBool("a non-ASCII table", runs(db, "CREATE TABLE \"Zoë's\" (\"naïve col\" TEXT, \"€\" REAL)"), TRUE)
+        SQLite::Statement uni := CREATE SQLite::Statement()
+        IF db->prepare(text("SELECT \"naïve col\", \"€\" FROM \"Zoë's\"")) THEN { uni := $= }
+        r->expectString("the table name", shown(uni->columnTableName(0)), "Zoë's")
+        r->expectString("the first origin", shown(uni->columnOriginName(0)), "naïve col")
+        r->expectString("the second origin", shown(uni->columnOriginName(1)), "€")
+        r->expectString("the second type", shown(uni->columnDeclaredType(1)), "REAL")
+        r->expectStatusSuccess("close()", db->close())
+    }
+
+    /// `d` as a String, or `<EMPTY>` when it is EMPTY.
+    METHOD shown(SQLite::DBString d) RETURNS String {
+        String s = "<EMPTY>"
+        IF d IS VALID THEN {
+            IF d->toString() THEN { s := $= }
+        }
+        RETURN (s)
+    }
+
+    METHOD text(REFERENCE String s) RETURNS SQLite::DBString {
+        SQLite::DBString d := s INTO SQLite::DBString
+        RETURN (d)
+    }
+
+    METHOD runs(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        IF db->exec(text(sql)) THEN { ok = TRUE }
+        RETURN (ok)
+    }
+
+    METHOD advance(MUTABLE REFERENCE SQLite::Statement stmt) RETURNS boolean {
+        boolean more = FALSE
+        IF stmt->step() THEN { more = $= }
+        RETURN (more)
+    }
+}

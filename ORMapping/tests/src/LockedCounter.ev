@@ -1,0 +1,45 @@
+// LockedCounter.ev — stands in for the ORBroker: every method takes the RecursiveLock,
+// and outer() calls middle() calls inner(), so a holder re-enters twice.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+SHARED CLASS LockedCounter IMPLEMENTS Shareable {
+    PRIVATE ORMapping::RecursiveLock lock
+    PRIVATE int64 total
+    PRIVATE int32 deepest
+
+    INIT() {
+        .lock := CREATE ORMapping::RecursiveLock()
+        .total = 0
+        .deepest = 0
+    }
+
+    MODIFY METHOD outer() {
+        .lock->acquire()
+        middle()
+        .lock->release()
+    }
+
+    MODIFY METHOD middle() {
+        .lock->acquire()
+        inner()
+        .lock->release()
+    }
+
+    MODIFY METHOD inner() {
+        .lock->acquire()
+        // a non-atomic read-modify-write: correct only if the lock excludes the other tasks
+        int64 t = .total
+        .total = t + 1
+        IF .lock->heldDepth() > .deepest THEN { .deepest = .lock->heldDepth() }
+        .lock->release()
+    }
+
+    METHOD value() RETURNS int64 { RETURN (.total) }
+    METHOD maxDepth() RETURNS int32 { RETURN (.deepest) }
+    METHOD shareableKind() RETURNS String { RETURN ("LockedCounter") }
+}

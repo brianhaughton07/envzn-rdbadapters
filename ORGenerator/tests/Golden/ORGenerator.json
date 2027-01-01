@@ -1,0 +1,7 @@
+{
+  "name": "ORGenerator",
+  "version": "0.0.0",
+  "target": "executable",
+  "entrypoint": "ORGenerator::Main::start",
+  "dependencies": [ { "name": "evTest" } ]
+}

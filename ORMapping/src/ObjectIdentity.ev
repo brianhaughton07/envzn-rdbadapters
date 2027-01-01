@@ -1,0 +1,129 @@
+// ObjectIdentity.ev — an object's identity: a UUIDv7 in one uint128 (ormapping-design.md §2).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// An object's identity, unique across every table. All zeros is null: a new object's
+/// identity until its first write, when `OIDFactory.generateOID()` mints one.
+VALUE CLASS ObjectIdentity IMPLEMENTS Cloneable,
+                                      Hashable,
+                                      Equatable OF ObjectIdentity,
+                                      Comparable OF ObjectIdentity {
+    // The identity's 128 bits: 0 is null, high 64 bits 0 is session-local, else minted.
+    uint128 oid
+
+    /// Creates the null identity.
+    INIT() { .oid = 0 }
+
+    /// Creates the identity whose bits are `value`, unchecked.
+    INIT(uint128 value) { .oid = value }
+
+    /// Creates an identity from the 16-byte big-endian form `toBytes()` writes (a BLOB column).
+    ///
+    /// Fewer than 16 bytes gives the null identity; bytes past the 16th are ignored.
+    INIT(REFERENCE binary[] bytes) {
+        .oid = 0
+        IF bytes.length >= 16 THEN {
+            FOR (int64 i = 0; i < 16; i++) {
+                uint8 octet = bytes[i] INTO uint8
+                uint128 b = octet
+                .oid = (.oid LSHIFT 8) BOR b
+            }
+        }
+    }
+
+    /// Whether this is the null identity (all zeros).
+    ///
+    /// Fails:   never.
+    METHOD isNull() RETURNS boolean { RETURN (.oid == 0) }
+
+    /// Whether this is a Session's key for an object not yet inserted.
+    ///
+    /// Such a key is non-zero, with the high 64 bits zero, which no UUIDv7 can be (its
+    /// timestamp fills the top 48 bits).
+    ///
+    /// Fails:   never.
+    METHOD isSessionLocal() RETURNS boolean { RETURN ((.oid != 0) AND ((.oid RSHIFT 64) == 0)) }
+
+    /// Whether this is a minted identity: neither null nor session-local.
+    ///
+    /// Fails:   never.
+    METHOD isMinted() RETURNS boolean { RETURN ((.oid RSHIFT 64) != 0) }
+
+    /// Returns 16 bytes, most significant first: the BLOB stored in an identity column.
+    ///
+    /// Fails:   never.
+    METHOD toBytes() RETURNS binary[] {
+        binary[] bytes = CREATE(16)
+        FOR (int32 i = 15; i >= 0; i--) {
+            uint64 masked = NumericUtilities.truncateToUint64((.oid RSHIFT (i * 8)) BAND 255)
+            uint8 octet = 0
+            IF masked AS uint8 THEN { octet = $RETURNED }      // can't fail: masked to 0..255
+            bytes[bytes.length] = octet INTO binary
+        }
+        RETURN (bytes)
+    }
+
+    /// Whether other has the same 128 bits.
+    ///
+    /// Fails:   never.
+    METHOD equals(REFERENCE ObjectIdentity other) RETURNS boolean { RETURN (.oid == other.oid) }
+
+    /// Whether this identity's bits, read as an unsigned number, are less than other's.
+    ///
+    /// Minted identities so order by their millisecond timestamp first.
+    ///
+    /// Fails:   never.
+    METHOD isLessThan(REFERENCE ObjectIdentity other) RETURNS boolean { RETURN (.oid < other.oid) }
+
+    /// Returns the low half XOR the high half.
+    ///
+    /// A UUIDv7's low 62 bits are random, so the low bits of the hash are too.
+    ///
+    /// Fails:   never.
+    METHOD hash() RETURNS uint64 {
+        uint64 low = NumericUtilities.truncateToUint64(.oid)
+        uint64 high = NumericUtilities.truncateToUint64(.oid RSHIFT 64)
+        RETURN (low BXOR high)
+    }
+
+    /// Returns a copy of this identity.
+    ///
+    /// Fails:   never.
+    METHOD clone() RETURNS ObjectIdentity {
+        ObjectIdentity copy := CREATE ObjectIdentity(.oid)
+        RETURN (copy)
+    }
+
+    /// Returns the milliseconds since the epoch in a UUIDv7's top 48 bits.
+    ///
+    /// Returns: 0 for the null identity or a session-local key.
+    /// Fails:   never.
+    METHOD timestampMs() RETURNS int64 {
+        RETURN (NumericUtilities.toInt64(NumericUtilities.truncateToUint64(.oid RSHIFT 80)))
+    }
+
+    /// Returns the canonical form: 32 lowercase hex digits, grouped 8-4-4-4-12.
+    ///
+    /// Fails:   never.
+    METHOD toString() RETURNS String {
+        DynamicString text := CREATE DynamicString(36)
+        FOR (int32 i = 31; i >= 0; i--) {
+            uint64 nibble = NumericUtilities.truncateToUint64((.oid RSHIFT (i * 4)) BAND 15)
+            IF text->append(digit(nibble)) IS FAILURE THEN { UNREACHABLE! }
+            IF (i == 24) OR (i == 20) OR (i == 16) OR (i == 12) THEN {
+                IF text->append('-') IS FAILURE THEN { UNREACHABLE! }
+            }
+        }
+        RETURN (text->toString())
+    }
+
+    /// Returns the lowercase hex digit for `nibble`, 0 ..< 16.
+    PRIVATE METHOD digit(uint64 nibble) RETURNS char32 {
+        String digits = "0123456789abcdef"
+        RETURN (digits[NumericUtilities.toInt64(nibble)])
+    }
+}

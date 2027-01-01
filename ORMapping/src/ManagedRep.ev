@@ -1,0 +1,247 @@
+// ManagedRep.ev — the bookkeeping every row's Rep carries (ormapping-design.md §3.3).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// The base of every generated `<Name>Rep`, which adds the row's columns and overrides the
+/// three writes. A plain class, not ABSTRACT: every method here has a working default.
+/// The generated Rep calls `markDirty(column)` from each setter, and a generated load calls
+/// `loaded(id, version)`; the Session's Cache and the Transaction manage the rest.
+CLASS ManagedRep IMPLEMENTS Identified {
+    // The row's identity: null while transient, then a session-local key, then minted.
+    PROTECTED ObjectIdentity oidval
+    // The row version this Rep matches; 0 until inserted or loaded.
+    PROTECTED int64 version
+    // Where the Rep stands relative to its row.
+    PROTECTED ObjectState state
+    // One flag per mapped column: changed since the Rep last matched its row.
+    PRIVATE boolean[] dirty
+
+    /// Creates a transient Rep of `columns` columns, none dirty, with no identity.
+    INIT(int32 columns) {
+        .oidval := CREATE ObjectIdentity()
+        .version = 0
+        .state = ObjectState.TRANSIENT
+        .dirty := CREATE boolean[](columns)
+        FOR (int32 i = 0; i < columns; i++) { .dirty[.dirty.length] = FALSE }
+    }
+
+    /// Returns the row's identity: null while transient, a session-local key while NEW.
+    ///
+    /// Fails:   never.
+    METHOD identity() RETURNS ObjectIdentity { RETURN (.oidval) }
+
+    /// Returns the row version this Rep matches; 0 until it is inserted or loaded.
+    ///
+    /// Fails:   never.
+    METHOD rowVersion() RETURNS int64 { RETURN (.version) }
+
+    /// Returns where the Rep stands relative to its row.
+    ///
+    /// Fails:   never.
+    METHOD objectState() RETURNS ObjectState { RETURN (.state) }
+
+    /// Returns how many columns the Rep tracks.
+    ///
+    /// Fails:   never.
+    METHOD columnCount() RETURNS int32 { RETURN (NumericUtilities.truncateToInt32(.dirty.length)) }
+
+    /// Whether any column has changed since the Rep last matched its row.
+    ///
+    /// Cost:    O(columns).
+    /// Fails:   never.
+    METHOD isDirty() RETURNS boolean {
+        FOR (int64 i = 0; i < .dirty.length; i++) {
+            IF .dirty[i] THEN { RETURN (TRUE) }
+        }
+        RETURN (FALSE)
+    }
+
+    /// Whether `column` has changed since the Rep last matched its row.
+    ///
+    /// Returns: FALSE for a column outside 0 ..< columnCount().
+    /// Fails:   never.
+    METHOD isColumnDirty(int32 column) RETURNS boolean {
+        IF (column < 0) OR (column >= .dirty.length) THEN { RETURN (FALSE) }
+        RETURN (.dirty[column])
+    }
+
+    /// Records, for a generated load, that the Rep now matches the row `id` at `rowVersion`.
+    ///
+    /// The Rep becomes MANAGED, with no column dirty.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD loaded(ObjectIdentity id, int64 rowVersion) {
+        .oidval := id
+        .version = rowVersion
+        .state = ObjectState.MANAGED
+        clean()
+    }
+
+    /// Returns the entity's name, for messages: "Person". A generated Rep overrides it.
+    ///
+    /// Returns: "object" here.
+    /// Fails:   never.
+    METHOD typeName() RETURNS String { RETURN ("object") }
+
+    /// Returns a transient copy of the data, for cloning a transient entity.
+    ///
+    /// The copy has no identity, version 0, nothing dirty. This base copy has the width and no
+    /// data; a generated Rep overrides it, covariantly, to copy its columns. It is the only
+    /// place a Rep is ever copied.
+    ///
+    /// Fails:   never.
+    METHOD copyRep() RETURNS ManagedRep {
+        ManagedRep copy := CREATE ManagedRep(columnCount())
+        RETURN (copy)
+    }
+
+    // ── the writes: a generated Rep overrides all six ──
+    // The Transaction prepares the Rep's SQL on the broker, the Rep binds its values, and
+    // the Transaction executes it and reads the rows changed.
+
+    /// Returns the INSERT of the identity, the version and every column.
+    ///
+    /// Returns: "" here, which `prepare()` refuses.
+    /// Fails:   never.
+    METHOD insertSql() RETURNS String { RETURN ("") }
+
+    /// Binds this Rep's values to the prepared `insertSql()`.
+    ///
+    /// Fails:   STATUS FAILURE ("no mapping for <type>") here, always; a generated Rep's
+    ///          bind FAILURE.
+    METHOD bindInsert(MUTABLE REFERENCE SQLite::Statement q) RETURNS STATUS { RETURN (unmapped()) }
+
+    /// Returns the UPDATE of the dirty columns and `version = version + 1`.
+    ///
+    /// `WHERE` the identity and the version this Rep holds: 0 rows changed means someone else
+    /// wrote the row first.
+    ///
+    /// Returns: "" here, which `prepare()` refuses.
+    /// Fails:   never.
+    METHOD updateSql() RETURNS String { RETURN ("") }
+
+    /// Binds this Rep's values to the prepared `updateSql()`.
+    ///
+    /// Fails:   STATUS FAILURE ("no mapping for <type>") here, always; a generated Rep's
+    ///          bind FAILURE.
+    METHOD bindUpdate(MUTABLE REFERENCE SQLite::Statement q) RETURNS STATUS { RETURN (unmapped()) }
+
+    /// Returns the DELETE `WHERE` the identity and the version this Rep holds; 0 rows is a
+    /// conflict.
+    ///
+    /// Returns: "" here, which `prepare()` refuses.
+    /// Fails:   never.
+    METHOD deleteSql() RETURNS String { RETURN ("") }
+
+    /// Binds this Rep's identity and version to the prepared `deleteSql()`.
+    ///
+    /// Fails:   STATUS FAILURE ("no mapping for <type>") here, always; a generated Rep's
+    ///          bind FAILURE.
+    METHOD bindDelete(MUTABLE REFERENCE SQLite::Statement q) RETURNS STATUS { RETURN (unmapped()) }
+
+    /// Returns how many statements to run after the main INSERT or UPDATE: a `MANY` link's
+    /// junction rows.
+    ///
+    /// None here; a generated Rep with a dirty `MANY` link returns its count.
+    ///
+    /// Fails:   never.
+    METHOD extraCount() RETURNS int32 { RETURN (0) }
+
+    /// Returns extra statement `i`, 0 ..< extraCount().
+    ///
+    /// Returns: "" here.
+    /// Fails:   never.
+    METHOD extraSql(int32 i) RETURNS String { RETURN ("") }
+
+    /// Binds extra statement `i`'s values to the prepared `extraSql(i)`.
+    ///
+    /// Fails:   STATUS FAILURE ("no mapping for <type>") here, always; a generated Rep's
+    ///          bind FAILURE.
+    METHOD bindExtra(int32 i, MUTABLE REFERENCE SQLite::Statement q) RETURNS STATUS { RETURN (unmapped()) }
+
+    /// Checks the Rep before it is written.
+    ///
+    /// A `REQUIRED` attribute or a `MANDATORY` link left empty is refused before any SQL runs
+    /// ("origin is required"). A generated Rep overrides it.
+    ///
+    /// Fails:   never here; a generated Rep's STATUS FAILURE names the empty attribute or link.
+    METHOD validate() RETURNS STATUS { RETURN (SUCCESS) }
+
+    /// Rewrites each link that holds a session-local key to the identity the flush minted
+    /// for it.
+    ///
+    /// Does nothing here; a generated Rep with links overrides it.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD resolveLinks(REFERENCE AliasMap aliases) { }
+
+    /// Returns the FAILURE for a write this base class has no SQL for.
+    PRIVATE METHOD unmapped() RETURNS STATUS { RETURN (FAILURE(("no mapping for $1")->format(typeName()))) }
+
+    /// Marks `column` changed; a column outside 0 ..< columnCount() is ignored.
+    ///
+    /// Fails:   never.
+    PROTECTED MODIFY METHOD markDirty(int32 column) {
+        IF (column >= 0) AND (column < .dirty.length) THEN { .dirty[column] = TRUE }
+    }
+
+    // ── the Cache's and the Transaction's ──
+
+    /// Whether the Rep was added in this Session and not yet inserted.
+    ///
+    /// Fails:   never.
+    INTERNAL METHOD isNew() RETURNS boolean { RETURN (.state == ObjectState.NEW) }
+
+    /// Whether the Rep was deleted in this Session.
+    ///
+    /// Fails:   never.
+    INTERNAL METHOD isRemoved() RETURNS boolean { RETURN (.state == ObjectState.REMOVED) }
+
+    /// Marks every column unchanged.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD clean() {
+        FOR (int64 i = 0; i < .dirty.length; i++) { .dirty[i] = FALSE }
+    }
+
+    /// Makes the Rep NEW under the session-local key `localKey`, at version 0.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD becomeNew(ObjectIdentity localKey) {
+        .oidval := localKey
+        .version = 0
+        .state = ObjectState.NEW
+    }
+
+    /// Gives the Rep its minted identity: the flush's first pass, before anything is written.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD assignIdentity(ObjectIdentity minted) { .oidval := minted }
+
+    /// Makes the Rep MANAGED at version 1, just before its INSERT runs.
+    ///
+    /// Its columns stay dirty until the INSERT succeeds and the flush cleans them.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD becomeInserted() {
+        .version = 1
+        .state = ObjectState.MANAGED
+    }
+
+    /// Records a successful UPDATE: the version goes up by one and no column is dirty.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD becomeUpdated() {
+        .version = .version + 1
+        clean()
+    }
+
+    /// Makes the Rep REMOVED: its DELETE runs at the next flush.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD becomeRemoved() { .state = ObjectState.REMOVED }
+}

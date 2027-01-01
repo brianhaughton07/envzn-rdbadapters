@@ -1,0 +1,27 @@
+{
+  "name": "ORMappingTest",
+  "version": "0.0.0",
+  "target": "executable",
+  "entrypoint": "ORMappingTest::Main::start",
+  "dependencies": [
+    {
+      "name": "ORMapping",
+      "path": "../"
+    },
+    {
+      "name": "SQLite",
+      "path": "../../SQLite"
+    },
+    {
+      "name": "evTest",
+      "path": "../../evTest"
+    }
+  ],
+  "allows-foreign": true,
+  "foreign": {
+    "headers": [
+      "sqlite3.h",
+      "orm_thread.h"
+    ]
+  }
+}

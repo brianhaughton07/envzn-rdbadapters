@@ -1,0 +1,319 @@
+// BlobHandles.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// V2 Phase 3 — incremental blob writing: bindZeroBlob reserves a blob's size,
+// Database->openBlob opens it in place, and the Blob reads and writes pieces of
+// it. Every refusal is a recoverable FAILURE: a range past the end (a blob
+// never grows), a read-only Blob, a row that changed under the Blob, a closed
+// Blob. A Blob outlives its Database safely, since sqlite3 keeps the
+// connection until the blob closes. Refusals are checked by message: a bare
+// STATUS's code can't be read until gh #466.
+CLASS BlobHandles {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        String file = "/tmp/envzn_sqlite_blobs.db"
+        SQLite::Database db := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE_CREATE)
+        r->expectStatusSuccess("connect() a file", db->connect())
+        r->expectBool("the schema", runs(db, "DROP TABLE IF EXISTS docs; CREATE TABLE docs (id INTEGER PRIMARY KEY, body BLOB, note TEXT, n INTEGER, tag BLOB); CREATE INDEX docs_by_tag ON docs (tag)"), TRUE)
+
+        r->beginSection("V2 blobs: bindZeroBlob reserves a blob of zeros")
+        SQLite::Statement ins := CREATE SQLite::Statement()
+        IF db->prepare(text("INSERT INTO docs (id, body, note, n, tag) VALUES (?1, ?2, 'hello', 7, x'01')")) THEN { ins := $= }
+        r->expectStatusSuccess("bind id 1", ins->bindInt64(1, 1))
+        r->expectStatusSuccess("bindZeroBlob(2, 16)", ins->bindZeroBlob(2, 16))
+        r->expectInt("insert row 1", inserted(ins), 1)
+        r->expectString("the blob is 16 zero bytes", scalar(db, "SELECT hex(body) FROM docs WHERE id = 1"), "00000000000000000000000000000000")
+        r->expectStatusSuccess("reset()", ins->reset())
+        r->expectStatusSuccess("bind id 2", ins->bindInt64(1, 2))
+        r->expectStatusSuccess("bindZeroBlob(2, 0)", ins->bindZeroBlob(2, 0))
+        r->expectInt("insert row 2", inserted(ins), 1)
+        r->expectString("a zero-size reservation is an empty blob, not NULL", scalar(db, "SELECT typeof(body) || ':' || length(body) FROM docs WHERE id = 2"), "blob:0")
+        r->expectStatusSuccess("reset() again", ins->reset())
+        r->expectString("a negative size is refused", messageOf(ins->bindZeroBlob(2, -1)), "a blob cannot have -1 bytes")
+        r->expectString("index 0 is out of range", messageOf(ins->bindZeroBlob(0, 4)), "parameter index 0 is out of range (1..2)")
+        r->expectString("index 3 is out of range", messageOf(ins->bindZeroBlob(3, 4)), "parameter index 3 is out of range (1..2)")
+        r->expectStatusFailure("a size past sqlite3's limit is TOOBIG", ins->bindZeroBlob(2, 3000000000))
+        r->expectStatusSuccess("bind id 3", ins->bindInt64(1, 3))
+        binary[] three := [0x0A, 0x0B, 0x0C]
+        r->expectStatusSuccess("bindBlob replaces a zero blob", ins->bindBlob(2, three))
+        r->expectInt("insert row 3", inserted(ins), 1)
+        r->expectString("row 3 holds its bytes", scalar(db, "SELECT hex(body) FROM docs WHERE id = 3"), "0A0B0C")
+
+        r->beginSection("V2 blobs: a writable Blob writes in place")
+        SQLite::Blob blob := CREATE SQLite::Blob()
+        IF db->openBlob(text("docs"), text("body"), 1, TRUE) THEN { blob := $= }
+        r->expectBool("openBlob() opened it", blob->isOpen(), TRUE)
+        r->expectBool("it is writable", blob->isWritable(), TRUE)
+        r->expectInt("size() is 16", blob->size(), 16)
+        binary[] head := [0x01, 0x02, 0x03, 0x04]
+        binary[] tail := [0xFC, 0xFD, 0xFE, 0xFF]
+        r->expectStatusSuccess("write the first 4 bytes", blob->write(0, head))
+        r->expectStatusSuccess("write the last 4 bytes", blob->write(12, tail))
+        r->expectBool("read(0, 4) is what was written", sameBytes(readOf(blob, 0, 4), head), TRUE)
+        r->expectBool("read(12, 4) is what was written", sameBytes(readOf(blob, 12, 4), tail), TRUE)
+        r->expectInt("read(4, 8) is 8 bytes", readOf(blob, 4, 8).length, 8)
+        r->expectBool("and they are still zero", allZero(readOf(blob, 4, 8)), TRUE)
+        r->expectString("the row holds the writes", scalar(db, "SELECT hex(body) FROM docs WHERE id = 1"), "010203040000000000000000FCFDFEFF")
+        binary[] whole := EMPTY
+        IF blob->readAll() THEN { whole := $= }
+        r->expectInt("readAll() is the whole 16 bytes", whole.length, 16)
+        r->expectBool("readAll() starts with the head", whole[0] == head[0], TRUE)
+        r->expectBool("readAll() ends with the tail", whole[15] == tail[3], TRUE)
+        binary[] nothing := EMPTY
+        r->expectStatusSuccess("an empty write is a no-op", blob->write(16, nothing))
+        r->expectInt("read(16, 0) at the end is empty", readOf(blob, 16, 0).length, 0)
+        r->expectInt("read(0, 0) is empty", readOf(blob, 0, 0).length, 0)
+
+        r->beginSection("V2 blobs: a blob never grows, so a range past its end is refused")
+        binary[] spill := [0x11, 0x22, 0x33, 0x44]
+        r->expectString("write(14, 4 bytes) is past the end", messageOf(blob->write(14, spill)), "bytes 14 to 18 are outside a blob of 16 bytes")
+        r->expectString("and writes nothing", scalar(db, "SELECT hex(substr(body, 13, 4)) FROM docs WHERE id = 1"), "FCFDFEFF")
+        r->expectString("write(-1, ...) is refused", messageOf(blob->write(-1, spill)), "bytes -1 to 3 are outside a blob of 16 bytes")
+        r->expectString("read(10, 10) is refused", messageOfRead(blob, 10, 10), "bytes 10 to 20 are outside a blob of 16 bytes")
+        r->expectString("read(0, -1) is refused", messageOfRead(blob, 0, -1), "bytes 0 to -1 are outside a blob of 16 bytes")
+        r->expectString("read(17, 0) is refused", messageOfRead(blob, 17, 0), "bytes 17 to 17 are outside a blob of 16 bytes")
+        r->expectInt("the size is unchanged", blob->size(), 16)
+
+        r->beginSection("V2 blobs: reopen() moves a Blob to another row")
+        r->expectStatusSuccess("reopen(3)", blob->reopen(3))
+        r->expectInt("row 3's size is 3", blob->size(), 3)
+        r->expectBool("row 3's bytes", sameBytes(readOf(blob, 0, 3), three), TRUE)
+        binary[] one := [0x7F]
+        r->expectStatusSuccess("write into row 3", blob->write(1, one))
+        r->expectString("row 3 holds the write", scalar(db, "SELECT hex(body) FROM docs WHERE id = 3"), "0A7F0C")
+        r->expectStatusSuccess("reopen(2), an empty blob", blob->reopen(2))
+        r->expectInt("its size is 0", blob->size(), 0)
+        r->expectStatusFailure("reopen(99), no such row", blob->reopen(99))
+        r->expectStatusFailure("a failed reopen leaves the Blob aborted", blob->reopen(1))
+        r->expectStatusSuccess("an aborted Blob still closes", blob->close())
+
+        r->beginSection("V2 blobs: a closed Blob refuses everything but close()")
+        r->expectBool("isOpen() is FALSE", blob->isOpen(), FALSE)
+        r->expectInt("size() is 0", blob->size(), 0)
+        r->expectString("read() is refused", messageOfRead(blob, 0, 0), "the blob is closed")
+        r->expectString("write() is refused", messageOf(blob->write(0, one)), "the blob is closed")
+        r->expectString("reopen() is refused", messageOf(blob->reopen(1)), "the blob is closed")
+        r->expectStatusSuccess("close() again is a no-op", blob->close())
+        SQLite::Blob fresh := CREATE SQLite::Blob()
+        r->expectBool("a Blob made by CREATE is closed", fresh->isOpen(), FALSE)
+        r->expectString("and refuses a read", messageOfRead(fresh, 0, 0), "the blob is closed")
+
+        r->beginSection("V2 blobs: a read-only Blob reads and refuses writes")
+        SQLite::Blob reader := CREATE SQLite::Blob()
+        IF db->openBlob(text("docs"), text("body"), 1, FALSE) THEN { reader := $= }
+        r->expectBool("opened read-only", reader->isOpen(), TRUE)
+        r->expectBool("not writable", reader->isWritable(), FALSE)
+        r->expectBool("it reads", sameBytes(readOf(reader, 0, 4), head), TRUE)
+        r->expectString("a write is SQLITE_READONLY", messageOf(reader->write(0, one)), "attempt to write a readonly database")
+        r->expectString("and writes nothing", scalar(db, "SELECT hex(substr(body, 1, 1)) FROM docs WHERE id = 1"), "01")
+        r->expectString("so does an empty write", messageOf(reader->write(0, nothing)), "attempt to write a readonly database")
+        r->expectBool("a refused write doesn't abort the Blob", sameBytes(readOf(reader, 0, 4), head), TRUE)
+        r->expectStatusSuccess("and close() doesn't repeat the refusal", reader->close())
+
+        r->beginSection("V2 blobs: a row changed under a Blob aborts it")
+        SQLite::Blob stale := CREATE SQLite::Blob()
+        IF db->openBlob(text("docs"), text("body"), 1, TRUE) THEN { stale := $= }
+        r->expectBool("opened", stale->isOpen(), TRUE)
+        r->expectBool("another column of the row changes", runs(db, "UPDATE docs SET n = 8 WHERE id = 1"), TRUE)
+        r->expectString("a read is SQLITE_ABORT", messageOfRead(stale, 0, 4), "query aborted")
+        r->expectString("a write is SQLITE_ABORT", messageOf(stale->write(0, one)), "query aborted")
+        r->expectString("reopen() is SQLITE_ABORT", messageOf(stale->reopen(1)), "query aborted")
+        r->expectInt("an aborted Blob's size is 0", stale->size(), 0)
+        r->expectString("even a zero-length read is SQLITE_ABORT", messageOfRead(stale, 0, 0), "query aborted")
+        r->expectStatusSuccess("close()", stale->close())
+        r->expectBool("row 4", runs(db, "INSERT INTO docs (id, body) VALUES (4, x'AABB')"), TRUE)
+        SQLite::Blob gone := CREATE SQLite::Blob()
+        IF db->openBlob(text("docs"), text("body"), 4, TRUE) THEN { gone := $= }
+        r->expectBool("row 4 is deleted", runs(db, "DELETE FROM docs WHERE id = 4"), TRUE)
+        r->expectString("a zero-length read sees the delete", messageOfRead(gone, 0, 0), "query aborted")
+        r->expectString("and so does a full one", messageOfRead(gone, 0, 2), "query aborted")
+        r->expectStatusSuccess("close()", gone->close())
+        SQLite::Blob emptied := CREATE SQLite::Blob()
+        IF db->openBlob(text("docs"), text("body"), 2, TRUE) THEN { emptied := $= }
+        r->expectBool("row 2, an empty blob, is deleted", runs(db, "DELETE FROM docs WHERE id = 2"), TRUE)
+        binary[] none := EMPTY
+        r->expectString("a zero-length write sees the delete", messageOf(emptied->write(0, none)), "query aborted")
+        r->expectStatusSuccess("close()", emptied->close())
+
+        r->beginSection("V2 blobs: openBlob() refusals are recoverable FAILUREs")
+        r->expectString("no such row", openMessage(db, "docs", "body", 99, FALSE), "no such rowid: 99")
+        r->expectString("no such table", openMessage(db, "nosuch", "body", 1, FALSE), "no such table: main.nosuch")
+        r->expectString("no such column", openMessage(db, "docs", "nosuch", 1, FALSE), "no such column: \"nosuch\"")
+        r->expectString("an integer is not a blob", openMessage(db, "docs", "n", 1, FALSE), "cannot open value of type integer")
+        r->expectString("an indexed column can't be opened writable", openMessage(db, "docs", "tag", 1, TRUE), "cannot open indexed column for writing")
+        r->expectString("but it can be read", openMessage(db, "docs", "tag", 1, FALSE), "")
+        r->expectString("a text column opens as bytes", openMessage(db, "docs", "note", 1, FALSE), "")
+        SQLite::Blob note := CREATE SQLite::Blob()
+        IF db->openBlob(text("docs"), text("note"), 1, FALSE) THEN { note := $= }
+        r->expectInt("'hello' is 5 bytes", note->size(), 5)
+        r->expectStatusSuccess("close()", note->close())
+        SQLite::Database never := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectString("before connect()", openMessage(never, "docs", "body", 1, FALSE), "the database is not open")
+
+        r->beginSection("V2 blobs: a write in a rolled-back transaction is undone")
+        r->expectStatusSuccess("beginTransaction()", db->beginTransaction())
+        SQLite::Blob txn := CREATE SQLite::Blob()
+        IF db->openBlob(text("docs"), text("body"), 1, TRUE) THEN { txn := $= }
+        binary[] ff := [0xEE, 0xEE, 0xEE, 0xEE]
+        r->expectStatusSuccess("write inside the transaction", txn->write(0, ff))
+        r->expectString("visible inside it", scalar(db, "SELECT hex(substr(body, 1, 4)) FROM docs WHERE id = 1"), "EEEEEEEE")
+        r->expectStatusSuccess("close() the Blob", txn->close())
+        r->expectStatusSuccess("rollbackTransaction()", db->rollbackTransaction())
+        r->expectString("the write is undone", scalar(db, "SELECT hex(substr(body, 1, 4)) FROM docs WHERE id = 1"), "01020304")
+
+        r->beginSection("V2 blobs: a megabyte written and read back in 64 KB pieces")
+        SQLite::Statement big := CREATE SQLite::Statement()
+        IF db->prepare(text("INSERT INTO docs (id, body) VALUES (10, ?1)")) THEN { big := $= }
+        r->expectStatusSuccess("bindZeroBlob(1, 1 MB)", big->bindZeroBlob(1, 1048576))
+        r->expectInt("insert it", inserted(big), 1)
+        SQLite::Blob mb := CREATE SQLite::Blob()
+        IF db->openBlob(text("docs"), text("body"), 10, TRUE) THEN { mb := $= }
+        r->expectInt("size() is 1 MB", mb->size(), 1048576)
+        boolean wrote = TRUE
+        FOR (int32 k = 0; k < 16; k++) {
+            binary[] piece := pattern(65536, k)
+            IF mb->write(k * 65536, piece) IS FAILURE THEN { wrote = FALSE }
+        }
+        r->expectBool("16 pieces written", wrote, TRUE)
+        boolean matched = TRUE
+        FOR (int32 k = 15; k >= 0; k--) {
+            binary[] expected := pattern(65536, k)
+            IF NOT sameBytes(readOf(mb, k * 65536, 65536), expected) THEN { matched = FALSE }
+        }
+        r->expectBool("16 pieces read back in reverse order match", matched, TRUE)
+        r->expectString("sqlite3 agrees on a byte in the last piece", scalar(db, "SELECT hex(substr(body, 983041 + 7, 1)) FROM docs WHERE id = 10"), "16")
+        r->expectStatusSuccess("close()", mb->close())
+
+        r->beginSection("V2 blobs: a Blob outlives its Database")
+        r->expectStatusSuccess("the first connection closes", db->close())
+        SQLite::Blob survivor := CREATE SQLite::Blob()
+        {
+            SQLite::Database inner := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE)
+            r->expectStatusSuccess("a second connection", inner->connect())
+            IF inner->openBlob(text("docs"), text("body"), 3, TRUE) THEN { survivor := $= }
+            r->expectStatusSuccess("the connection closes with the Blob open", inner->close())
+        }
+        r->expectBool("the Blob is still open", survivor->isOpen(), TRUE)
+        binary[] first := [0x0A]
+        r->expectBool("it still reads", sameBytes(readOf(survivor, 0, 1), first), TRUE)
+        binary[] last := [0x5A]
+        r->expectStatusSuccess("it still writes", survivor->write(2, last))
+        r->expectStatusSuccess("closing it frees the connection", survivor->close())
+        SQLite::Blob dropped := CREATE SQLite::Blob()
+        {
+            SQLite::Database scoped := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE)
+            r->expectStatusSuccess("a third connection", scoped->connect())
+            IF scoped->openBlob(text("docs"), text("body"), 3, FALSE) THEN { dropped := $= }
+        }
+        binary[] written := [0x0A, 0x7F, 0x5A]
+        r->expectBool("a Blob outlives a Database dropped by CLEANUP", sameBytes(readOf(dropped, 0, 3), written), TRUE)
+        SQLite::Database check := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE)
+        r->expectStatusSuccess("reopen the file", check->connect())
+        r->expectString("the survivor's write is in the file", scalar(check, "SELECT hex(body) FROM docs WHERE id = 3"), "0A7F5A")
+        r->expectStatusSuccess("the scoped Blob closes after its Database is gone", dropped->close())
+        r->expectBool("drop the table once no Blob holds it", runs(check, "DROP TABLE docs"), TRUE)
+        r->expectStatusSuccess("close()", check->close())
+    }
+
+    /// `n` bytes counting up from `seed`, modulo 251, so no two pieces match.
+    METHOD pattern(int64 n, int32 seed) RETURNS binary[] {
+        binary[] out = CREATE(n)
+        FOR (int64 i = 0; i < n; i++) {
+            int64 v = (i + (seed INTO int64)) % 251
+            binary b = 0x00
+            IF v AS binary THEN { b = $= }
+            out[out.length] = b
+        }
+        RETURN (out)
+    }
+
+    METHOD readOf(MUTABLE REFERENCE SQLite::Blob blob, int32 offset, int32 length) RETURNS binary[] {
+        binary[] got := EMPTY
+        IF blob->read(offset, length) THEN { got := $= }
+        RETURN (got)
+    }
+
+    METHOD messageOfRead(MUTABLE REFERENCE SQLite::Blob blob, int32 offset, int32 length) RETURNS String {
+        String why = ""
+        IF blob->read(offset, length) THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    /// openBlob's failure message, "" if it opened (and the Blob is closed again).
+    METHOD openMessage(MUTABLE REFERENCE SQLite::Database db, REFERENCE String table, REFERENCE String column, int64 rowid, boolean writable) RETURNS String {
+        String why = ""
+        IF db->openBlob(text(table), text(column), rowid, writable) THEN {
+            SQLite::Blob opened := $=
+            IF opened->close() IS FAILURE THEN { why = "close failed" }
+        }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    METHOD allZero(REFERENCE binary[] a) RETURNS boolean {
+        FOR (int64 i = 0; i < a.length; i++) {
+            IF a[i] != 0x00 THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    METHOD sameBytes(REFERENCE binary[] a, REFERENCE binary[] b) RETURNS boolean {
+        IF a.length != b.length THEN { RETURN (FALSE) }
+        FOR (int64 i = 0; i < a.length; i++) {
+            IF a[i] != b[i] THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    /// The message a STATUS carries: "" for SUCCESS.
+    METHOD messageOf(STATUS s) RETURNS String {
+        String why = ""
+        MATCH s {
+            WHEN SUCCESS: { why = "" }
+            WHEN PARTIAL_SUCCESS(m): { why := m }
+            WHEN FAILURE(m): { why := m }
+        }
+        RETURN (why)
+    }
+
+    /// The first column of the first row of `sql` as text, "<none>" if there is none.
+    METHOD scalar(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS String {
+        String out = "<none>"
+        SQLite::Statement q := CREATE SQLite::Statement()
+        IF db->prepare(text(sql)) THEN { q := $= }
+        boolean more = FALSE
+        IF q->step() THEN { more = $= }
+        IF more THEN {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+            SQLite::DBString value := row->getText(0)
+            IF value IS VALID THEN {
+                IF value->toString() THEN { out := $= }
+            }
+        }
+        RETURN (out)
+    }
+
+    METHOD inserted(MUTABLE REFERENCE SQLite::Statement stmt) RETURNS int64 {
+        int64 n = -1
+        IF stmt->execute() THEN { n = $= }
+        RETURN (n)
+    }
+
+    METHOD text(REFERENCE String s) RETURNS SQLite::DBString {
+        SQLite::DBString d := s INTO SQLite::DBString
+        RETURN (d)
+    }
+
+    METHOD runs(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        IF db->exec(text(sql)) THEN { ok = TRUE }
+        RETURN (ok)
+    }
+}

@@ -1,0 +1,154 @@
+// Generator.ev — one run: a module's definitions/ in, its src-generated/ out (ormapping-design.md §9).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+NAMESPACE Generator {
+    /// Generates a module's ORMapping classes from its .def files.
+    ///
+    /// Reads `<folder>/definitions/*.def`, and writes, for each class Name, NameRep.ev,
+    /// NameMap.ev and NameEntity.ev into `<folder>/src-generated/`, and Name.ev too unless
+    /// `<folder>/src/Name.ev` exists (a stale generated one is then removed). Nothing is
+    /// written if a .def has an error; each is printed, at its line, in CES form. A .def that
+    /// cannot be read parses as empty, so it is reported as ORG102. On success it prints how
+    /// many files it wrote. Files written before a write fails are left in place.
+    ///
+    /// Fails:   STATUS FAILURE when there is no definitions/ folder, no <name>.json manifest,
+    ///          or no .def file; when a .def has an error (the diagnostics go to stderr);
+    ///          or when src-generated/ cannot be created, a file cannot be written, or a stale
+    ///          Name.ev cannot be removed.
+    METHOD run(REFERENCE String folder) RETURNS STATUS {
+        Path root := CREATE Path(folder)
+        Path definitions := root->join("definitions")
+        IF NOT definitions->isDirectory() THEN { RETURN (FAILURE(("ORGenerator: no definitions/ folder in $1")->format(folder))) }
+        String module = ""
+        IF moduleName(root) THEN { module := $RETURNED }
+        ELSE { RETURN (FAILURE(("ORGenerator: $1")->format($ERR_MESSAGE))) }
+        String[] files := defFiles(definitions)
+        IF files.length == 0 THEN { RETURN (FAILURE(("ORGenerator: no .def files in $1")->format(definitions->toString()))) }
+        Diagnostics d := CREATE Diagnostics()
+        DefParser parser := CREATE DefParser()
+        Model m := CREATE Model()
+        FOR (int64 i = 0; i < files.length; i++) {
+            Path file := definitions->join(files[i])
+            String text := file->readText()
+            IF m->add(parser->parse(files[i], text, d)) IS FAILURE THEN { UNREACHABLE! }
+        }
+        IF Validator.validate(m, d) IS FAILURE THEN { }
+        IF d->hasErrors() THEN {
+            Stdio->printlineErr(d->render())
+            RETURN (FAILURE(("ORGenerator: $1 errors; nothing written")->format(d->count())))
+        }
+        Path out := root->join("src-generated")
+        IF NOT out->isDirectory() THEN {
+            IF out->makeDir() IS FAILURE THEN { RETURN (FAILURE(("ORGenerator: could not create $1")->format(out->toString()))) }
+        }
+        Path src := root->join("src")
+        int64 written = 0
+        FOR (int64 i = 0; i < m->size(); i++) {
+            REFERENCE ClassDef c =@ m->at(i)
+            STATUS a = write(out, ("$1Rep.ev")->format(c.name), Emitter.rep(c, module))
+            IF a IS FAILURE THEN { RETURN (a) }
+            STATUS b = write(out, ("$1Map.ev")->format(c.name), Emitter.map(c, module))
+            IF b IS FAILURE THEN { RETURN (b) }
+            STATUS e = write(out, ("$1Entity.ev")->format(c.name), Emitter.entity(c, module))
+            IF e IS FAILURE THEN { RETURN (e) }
+            written = written + 3
+            String own := ("$1.ev")->format(c.name)
+            Path mine := src->join(own)
+            IF mine->exists() THEN {
+                Path stale := out->join(own)
+                IF stale->exists() THEN {
+                    IF stale->remove() IS FAILURE THEN { RETURN (FAILURE(("ORGenerator: could not remove $1")->format(stale->toString()))) }
+                }
+            }
+            ELSE {
+                STATUS dc = write(out, own, Emitter.defaultClass(c, module))
+                IF dc IS FAILURE THEN { RETURN (dc) }
+                written = written + 1
+            }
+        }
+        printline(("ORGenerator: wrote $1 files to $2")->format(written, out->toString()))
+        RETURN (SUCCESS)
+    }
+
+    /// Writes text to the file `name` in dir, replacing it.
+    ///
+    /// Fails:   STATUS FAILURE when the file cannot be opened or written.
+    METHOD write(REFERENCE Path dir, REFERENCE String name, REFERENCE String text) RETURNS STATUS {
+        Path file := dir->join(name)
+        IF file->writeText(text) IS FAILURE THEN { RETURN (FAILURE(("ORGenerator: could not write $1")->format(file->toString()))) }
+        RETURN (SUCCESS)
+    }
+
+    /// Returns the folder's .def file names, in name order, so every run writes the same files.
+    ///
+    /// Returns: the bare names (no directory); none when the folder cannot be listed.
+    /// Cost:    O(n²) in the number of .def files (an insertion sort).
+    /// Fails:   never.
+    METHOD defFiles(REFERENCE Path definitions) RETURNS String[] {
+        String[] names := CREATE String[](0)
+        IF definitions->listFiles() THEN {
+            Array[Path] found := $RETURNED
+            FOR (int64 i = 0; i < found->size(); i++) {
+                MUTABLE REFERENCE Path p =@ found[i]
+                IF p->extension()->equals(".def") THEN { names[names.length] := p->basename() }
+            }
+        }
+        FOR (int64 i = 1; i < names.length; i++) {
+            int64 j = i
+            WHILE (j > 0) AND (names[j]->isLessThan(names[j - 1])) DO {
+                names->swap(j, j - 1)
+                j = j - 1
+            }
+        }
+        RETURN (names)
+    }
+
+    /// Returns the module's name: the "name" in the folder's <name>.json manifest.
+    ///
+    /// The manifest is the first .json, in listing order, whose first "name" value is also
+    /// its file stem.
+    ///
+    /// Fails:   STATUS FAILURE when the folder cannot be listed or holds no such manifest.
+    METHOD moduleName(REFERENCE Path root) RETURNS (String name | STATUS status) {
+        IF root->listFiles() THEN {
+            Array[Path] found := $RETURNED
+            FOR (int64 i = 0; i < found->size(); i++) {
+                MUTABLE REFERENCE Path p =@ found[i]
+                IF p->extension()->equals(".json") THEN {
+                    String text := p->readText()
+                    String value := jsonName(text)
+                    IF (NOT value->equals("")) AND (p->stem()->equals(value)) THEN {
+                        name := value
+                        RETURN (name)
+                    }
+                }
+            }
+        }
+        status = FAILURE(("no <name>.json module manifest in $1")->format(root->toString()))
+        RETURN (status)
+    }
+
+    /// Returns the string after the first "name": in `text`, or "".
+    ///
+    /// Not a JSON parse: it takes the first `"name"` anywhere in the text, nested or not, then
+    /// the next quoted string after it, with no escapes honoured.
+    ///
+    /// Fails:   never.
+    METHOD jsonName(REFERENCE String text) RETURNS String {
+        int64 at = -1
+        IF text->find("\"name\"") THEN { at = $RETURNED }
+        IF at < 0 THEN { RETURN ("") }
+        int64 i = at + 6
+        WHILE (i < text->length()) AND (text[i] != '"') DO { i = i + 1 }
+        int64 start = i + 1
+        int64 end = start
+        WHILE (end < text->length()) AND (text[end] != '"') DO { end = end + 1 }
+        IF end >= text->length() THEN { RETURN ("") }
+        RETURN (text->substring(start, end - start))
+    }
+}

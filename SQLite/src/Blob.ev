@@ -1,0 +1,256 @@
+// Blob.ev — Blob, one blob value opened in place for incremental reads and writes.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLite
+
+// One blob, opened in place by `Database->openBlob(table, column, rowid,
+// writable)` and read or written in pieces with no SELECT and no UPDATE. A blob
+// never grows: reserve its size first with `Statement->bindZeroBlob`. The
+// sqlite3_blob* is a typed C pointer, so it persists in an `opaque` field, as
+// the connection's does; `close` unwraps it, so `isOpen` is `.blob->loaded()`.
+//
+// A Blob holds no reference to its Database: sqlite3_close_v2 keeps a
+// connection with an open blob alive until the blob closes, so a Blob that
+// outlives its Database still reads, writes and closes safely. The handle has
+// no error message of its own, so a failure reads sqlite3_errstr of its code.
+//
+// Two refusals are made here rather than by sqlite3. A write through a
+// read-only Blob: sqlite3 would keep that error and repeat it from blob_close.
+// And any use after an abort: sqlite3 then reports the size as 0, so a range
+// check would misreport the abort as a range error. Zero-length reads and
+// writes still go to sqlite3, which is what notices a row changed under them.
+FOREIGN_TYPE BIND (sqlite3 *) SQLITE3
+FOREIGN_TYPE BIND (sqlite3_blob *) SQLITE3_BLOB
+FOREIGN BIND CONSTANT int32 SQLITE_OK
+FOREIGN BIND CONSTANT int32 SQLITE_MISUSE
+FOREIGN BIND CONSTANT int32 SQLITE_RANGE
+FOREIGN BIND CONSTANT int32 SQLITE_TOOBIG
+FOREIGN BIND CONSTANT int32 SQLITE_ABORT
+FOREIGN BIND CONSTANT int32 SQLITE_READONLY
+FOREIGN BIND sqlite3_errmsg(SQLITE3 db) RETURNS String
+FOREIGN BIND sqlite3_errstr(int32 rc) RETURNS String
+FOREIGN BIND sqlite3_extended_errcode(SQLITE3 db) RETURNS int32
+FOREIGN BIND sqlite3_blob_open(SQLITE3 db, char8[] schema, char8[] table, char8[] column, int64 rowid, int32 flags, LOAD SQLITE3_BLOB blob) RETURNS int32
+FOREIGN BIND sqlite3_blob_bytes(SQLITE3_BLOB blob) RETURNS int32
+FOREIGN BIND sqlite3_blob_read(SQLITE3_BLOB blob, LOAD binary[] buf, int32 n, int32 offset) RETURNS int32
+FOREIGN BIND sqlite3_blob_write(SQLITE3_BLOB blob, binary[] data, int32 n, int32 offset) RETURNS int32
+FOREIGN BIND sqlite3_blob_reopen(SQLITE3_BLOB blob, int64 rowid) RETURNS int32
+FOREIGN BIND sqlite3_blob_close(SQLITE3_BLOB blob) RETURNS int32
+
+/// An open blob, made by `Database->openBlob`. Every method is a recoverable
+/// FAILURE, never a PANIC: on a closed Blob (MISUSE), for a range that leaves
+/// the blob (RANGE), for a write through a read-only Blob (SQLITE_READONLY),
+/// and once its row has changed or been deleted (SQLITE_ABORT). An aborted Blob
+/// stays aborted: close it and open the blob again. CLEANUP closes it.
+CLASS Blob {
+    // The sqlite3_blob*, empty before open() and after close().
+    PRIVATE opaque blob
+    // Whether the blob was opened writable.
+    PRIVATE boolean canWrite
+    // Whether sqlite3 has expired the handle (its row changed, or a reopen failed).
+    PRIVATE boolean aborted
+
+    /// Creates an unopened Blob; `Database->openBlob` opens it.
+    INIT() {
+        .canWrite = FALSE
+        .aborted = FALSE
+    }
+
+    /// Opens the blob in `column` of row `rowid` of `table` (schema "main") over the
+    /// connection's lent handle, as `compile` does; read-only unless `writable`.
+    ///
+    /// Fails:   STATUS FAILURE with sqlite3's message and extended code when
+    ///          sqlite3_blob_open refuses: no such table, column or row, a value that is
+    ///          not a blob or text, or a writable open of a read-only database or an
+    ///          indexed column.
+    INTERNAL MODIFY METHOD open(REFERENCE opaque db, REFERENCE DBString table, REFERENCE DBString column,
+                                int64 rowid, boolean writable) RETURNS STATUS {
+        DBString schema := "main" INTO DBString
+        int32 flags = 0
+        IF writable THEN { flags = 1 }
+        int32 rc = FOREIGN::SQLITE_OK
+        String why = ""
+        UNSAFE {
+            SQLITE3_BLOB handle
+            rc = FOREIGN::sqlite3_blob_open(db, schema->data(), table->data(), column->data(), rowid, flags, handle)
+            IF rc == FOREIGN::SQLITE_OK THEN { .blob = handle }
+            ELSE {
+                why := FOREIGN::sqlite3_errmsg(db)
+                rc = FOREIGN::sqlite3_extended_errcode(db)
+            }
+        }
+        IF rc != FOREIGN::SQLITE_OK THEN { RETURN (FAILURE(why, rc)) }
+        .canWrite = writable
+        .aborted = FALSE
+        RETURN (SUCCESS)
+    }
+
+    /// Whether the Blob is open: TRUE until `close()`, aborted or not.
+    ///
+    /// Fails:   never.
+    METHOD isOpen() RETURNS boolean {
+        RETURN (.blob->loaded())
+    }
+
+    /// Whether the Blob was opened writable.
+    ///
+    /// Fails:   never.
+    METHOD isWritable() RETURNS boolean {
+        RETURN (.canWrite)
+    }
+
+    /// Returns the blob's size in bytes, fixed when it was opened or reopened.
+    ///
+    /// Returns: 0 once closed or aborted.
+    /// Fails:   never.
+    METHOD size() RETURNS int32 {
+        int32 n = 0
+        IF .blob->loaded() THEN {
+            UNSAFE { n = FOREIGN::sqlite3_blob_bytes(.blob) }
+        }
+        RETURN (n)
+    }
+
+    /// Returns `length` bytes starting at `offset`.
+    ///
+    /// Cost:    O(length).
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when closed; (SQLITE_ABORT) once aborted;
+    ///          (SQLITE_RANGE) when `offset .. offset + length` leaves the blob or either is
+    ///          negative; sqlite3's code, with its generic message, when the read fails —
+    ///          SQLITE_ABORT when the row changed since the open, which aborts the Blob.
+    MODIFY METHOD read(int32 offset, int32 length) RETURNS (binary[] bytes | STATUS status) {
+        STATUS usable = .usable(offset, length)
+        IF usable IS FAILURE THEN {
+            status = usable
+            RETURN (status)
+        }
+        bytes := CREATE(length)
+        int32 rc = 0
+        UNSAFE { rc = FOREIGN::sqlite3_blob_read(.blob, bytes, length, offset) }
+        IF rc != FOREIGN::SQLITE_OK THEN {
+            status = .failed(rc)
+            RETURN (status)
+        }
+        RETURN (bytes)
+    }
+
+    /// Returns the whole blob.
+    ///
+    /// Cost:    O(size()).
+    /// Fails:   STATUS FAILURE as read() does: closed (SQLITE_MISUSE), aborted
+    ///          (SQLITE_ABORT), or sqlite3's code when the read fails.
+    MODIFY METHOD readAll() RETURNS (binary[] bytes | STATUS status) {
+        IF .read(0, .size()) THEN {
+            bytes := $=
+            RETURN (bytes)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Overwrites `data.length` bytes starting at `offset`.
+    ///
+    /// The blob never grows, so a write past its end is FAILURE (RANGE) and writes nothing.
+    ///
+    /// Cost:    O(data.length).
+    /// Fails:   STATUS FAILURE (SQLITE_TOOBIG) when `data` is longer than int32 bytes;
+    ///          (SQLITE_MISUSE) when closed; (SQLITE_ABORT) once aborted; (SQLITE_RANGE)
+    ///          when the range leaves the blob; (SQLITE_READONLY) when not opened writable;
+    ///          sqlite3's code, with its generic message, when the write fails —
+    ///          SQLITE_ABORT when the row changed since the open, which aborts the Blob.
+    MODIFY METHOD write(int32 offset, REFERENCE binary[] data) RETURNS STATUS {
+        int32 n = 0
+        IF data.length AS int32 THEN { n = $= }
+        ELSE { RETURN (FAILURE("the data is larger than a blob can be", FOREIGN::SQLITE_TOOBIG)) }
+        STATUS usable = .usable(offset, n)
+        IF usable IS FAILURE THEN { RETURN (usable) }
+        IF NOT .canWrite THEN { RETURN (.failed(FOREIGN::SQLITE_READONLY)) }
+        int32 rc = 0
+        UNSAFE { rc = FOREIGN::sqlite3_blob_write(.blob, data, n, offset) }
+        IF rc != FOREIGN::SQLITE_OK THEN { RETURN (.failed(rc)) }
+        RETURN (SUCCESS)
+    }
+
+    /// Moves the Blob to the same column of row `rowid`, faster than closing and opening.
+    ///
+    /// An aborted Blob cannot be reopened: sqlite3 answers SQLITE_ABORT.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when closed; sqlite3's code, with its generic
+    ///          message, when there is no such row or its value is not a blob or text, and
+    ///          the Blob is then aborted.
+    MODIFY METHOD reopen(int64 rowid) RETURNS STATUS {
+        IF NOT .blob->loaded() THEN { RETURN (.closedFailure()) }
+        int32 rc = 0
+        UNSAFE { rc = FOREIGN::sqlite3_blob_reopen(.blob, rowid) }
+        IF rc != FOREIGN::SQLITE_OK THEN {
+            .aborted = TRUE
+            RETURN (.failed(rc))
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Closes the Blob; closing one already closed is a no-op SUCCESS.
+    ///
+    /// The handle is released whatever sqlite3_blob_close reports. A later read, write
+    /// or reopen is FAILURE (SQLITE_MISUSE); size() reads 0 and isOpen() FALSE.
+    ///
+    /// Fails:   STATUS FAILURE with sqlite3's code and generic message when sqlite3_blob_close
+    ///          reports an error: the commit of a writable Blob's implicit transaction
+    ///          failed, or an error an earlier write left behind.
+    MODIFY METHOD close() RETURNS STATUS {
+        STATUS result = SUCCESS
+        UNSAFE {
+            IF opaque[SQLITE3_BLOB]->unwrap(.blob) THEN {
+                SQLITE3_BLOB handle := $=
+                int32 rc := FOREIGN::sqlite3_blob_close(handle)
+                IF rc != FOREIGN::SQLITE_OK THEN { result = .failed(rc) }
+            }
+        }
+        RETURN (result)
+    }
+
+    /// Returns SUCCESS when the Blob is open, not aborted, and `offset .. offset + length`
+    /// lies inside the blob.
+    ///
+    /// Returns: FAILURE (SQLITE_MISUSE) when closed, (SQLITE_ABORT) once aborted, (SQLITE_RANGE)
+    ///          for a range outside the blob or a negative offset or length.
+    PRIVATE MODIFY METHOD usable(int32 offset, int32 length) RETURNS STATUS {
+        IF NOT .blob->loaded() THEN { RETURN (.closedFailure()) }
+        IF .aborted THEN { RETURN (.failed(FOREIGN::SQLITE_ABORT)) }
+        int32 size = .size()
+        IF (offset < 0) OR (length < 0) OR (offset > size - length) THEN {
+            int64 start = offset INTO int64
+            int64 end = start + (length INTO int64)
+            RETURN (FAILURE(("bytes $1 to $2 are outside a blob of $3 bytes")->format(start, end, size), FOREIGN::SQLITE_RANGE))
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Returns the SQLITE_MISUSE FAILURE for a closed Blob.
+    PRIVATE METHOD closedFailure() RETURNS STATUS {
+        RETURN (FAILURE("the blob is closed", FOREIGN::SQLITE_MISUSE))
+    }
+
+    /// Returns sqlite3's failure for `rc`, with sqlite3_errstr's generic message.
+    ///
+    /// An abort (of any extended form) is remembered, so every later use is refused.
+    PRIVATE MODIFY METHOD failed(int32 rc) RETURNS STATUS {
+        IF (rc BAND 0xFF) == FOREIGN::SQLITE_ABORT THEN { .aborted = TRUE }
+        String why = ""
+        UNSAFE { why := FOREIGN::sqlite3_errstr(rc) }
+        RETURN (FAILURE(why, rc))
+    }
+
+    /// Closes the blob if it is still open, dropping any error sqlite3_blob_close reports.
+    CLEANUP {
+        UNSAFE {
+            IF opaque[SQLITE3_BLOB]->unwrap(.blob) THEN {
+                SQLITE3_BLOB handle := $=
+                int32 ignored := FOREIGN::sqlite3_blob_close(handle)
+            }
+        }
+    }
+}

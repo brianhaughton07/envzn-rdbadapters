@@ -1,0 +1,18 @@
+{
+  "name": "ORMapping",
+  "version": "0.1.0+4",
+  "target": "shared_library",
+  "allows-foreign": true,
+  "foreign": {
+    "headers": [
+      "sqlite3.h",
+      "orm_thread.h"
+    ]
+  },
+  "dependencies": [
+    {
+      "name": "SQLite",
+      "path": "../SQLite"
+    }
+  ]
+}

@@ -1,0 +1,98 @@
+// ParseTests.ev — G1: one .def line at a time, into the model.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS ParseTests {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        Check k := CREATE Check()
+        DefParser p := CREATE DefParser()
+
+        r->beginSection("G1 parse: Location")
+        Diagnostics d := CREATE Diagnostics()
+        ClassDef loc := p->parse("Location.def", Defs.location(), d)
+        r->expectInt("no diagnostics", d->count(), 0)
+        r->expectString("the class", loc.name, "Location")
+        r->expectBool("concrete", loc.isAbstract, FALSE)
+        r->expectInt("its CLASS line", loc.line, 1)
+        r->expectInt("two attributes", loc->attributeCount(), 2)
+        r->expectString("the first's name", loc->attributeAt(0).name, "code")
+        r->expectString("its type", loc->attributeAt(0).typeName, "string")
+        r->expectInt("its length", loc->attributeAt(0).length, 8)
+        r->expectBool("REQUIRED", loc->attributeAt(0).required, TRUE)
+        r->expectInt("its line", loc->attributeAt(0).line, 2)
+        r->expectInt("its column: the name", loc->attributeAt(0).column, 30)
+        r->expectBool("the second is not REQUIRED", loc->attributeAt(1).required, FALSE)
+        r->expectInt("its length", loc->attributeAt(1).length, 128)
+        r->expectInt("one index", loc->indexCount(), 1)
+        r->expectString("on code", loc->indexAt(0).column, "code")
+        r->expectBool("UNIQUE", loc->indexAt(0).unique, TRUE)
+
+        r->beginSection("G1 parse: Flight's relationships")
+        Diagnostics d2 := CREATE Diagnostics()
+        ClassDef fl := p->parse("Flight.def", Defs.flight(), d2)
+        r->expectInt("no diagnostics", d2->count(), 0)
+        r->expectInt("one attribute", fl->attributeCount(), 1)
+        r->expectInt("three relationships", fl->relationshipCount(), 3)
+        r->expectString("legs", fl->relationshipAt(0).name, "legs")
+        r->expectBool("MANY", fl->relationshipAt(0).isMany, TRUE)
+        r->expectString("of FlightLeg", fl->relationshipAt(0).target, "FlightLeg")
+        r->expectBool("MANDATORY", fl->relationshipAt(0).mandatory, TRUE)
+        r->expectBool("PROPAGATE-DELETE", fl->relationshipAt(0).propagate, TRUE)
+        r->expectBool("primaryPlan is ONE", fl->relationshipAt(1).isMany, FALSE)
+        r->expectBool("alternatePlan not MANDATORY", fl->relationshipAt(2).mandatory, FALSE)
+        r->expectBool("but PROPAGATE-DELETE", fl->relationshipAt(2).propagate, TRUE)
+
+        r->beginSection("G1 parse: the rest of the model")
+        Diagnostics d3 := CREATE Diagnostics()
+        ClassDef leg := p->parse("FlightLeg.def", Defs.flightLeg(), d3)
+        ClassDef air := p->parse("Aircraft.def", Defs.aircraft(), d3)
+        ClassDef crew := p->parse("Crew.def", Defs.crew(), d3)
+        ClassDef plan := p->parse("FlightPlan.def", Defs.flightPlan(), d3)
+        r->expectInt("no diagnostics in four files", d3->count(), 0)
+        r->expectInt("FlightLeg: four dates", leg->attributeCount(), 4)
+        r->expectString("a date", leg->attributeAt(1).typeName, "date")
+        r->expectInt("no length", leg->attributeAt(1).length, 0)
+        r->expectBool("a plain INDEX", leg->indexAt(0).unique, FALSE)
+        r->expectString("Aircraft: a boolean", air->attributeAt(3).typeName, "boolean")
+        r->expectString("Crew: a text", crew->attributeAt(0).typeName, "text")
+        r->expectString("FlightPlan: REQUIRED text", plan->attributeAt(0).typeName, "text")
+
+        r->beginSection("G1 parse: ABSTRACT, SUBCLASS, PARENT, comments, blank lines")
+        Diagnostics d4 := CREATE Diagnostics()
+        ClassDef person := p->parse("Person.def", "// a person\n\nABSTRACT CLASS Person\nSUBCLASS Employee\nSUBCLASS Customer\n\nATTRIBUTE string name   // the name\n", d4)
+        r->expectInt("no diagnostics", d4->count(), 0)
+        r->expectBool("abstract", person.isAbstract, TRUE)
+        r->expectInt("its CLASS line, after a comment and a blank", person.line, 3)
+        r->expectInt("two subclasses", person->subclassCount(), 2)
+        r->expectString("the second", person->subclassAt(1), "Customer")
+        r->expectInt("the attribute's line", person->attributeAt(0).line, 7)
+        ClassDef emp := p->parse("Employee.def", "CLASS Employee\nPARENT Person\nATTRIBUTE long salary\n", d4)
+        r->expectString("PARENT", emp.parent, "Person")
+        r->expectString("long", emp->attributeAt(0).typeName, "long")
+
+        r->beginSection("G1 parse: errors, at the .def line and column")
+        r->expectString("an unknown keyword", k->only(k->parseOne("Bad.def", "CLASS Bad\nATRIBUTE string x\n")), "2:1 ORG101 'ATRIBUTE' is not a .def keyword")
+        r->expectString("no CLASS line first", k->only(k->parseOne("Bad.def", "ATTRIBUTE string x\nCLASS Bad\n")), "1:1 ORG102 the first declaration must be CLASS or ABSTRACT CLASS")
+        r->expectString("a second CLASS", k->only(k->parseOne("Bad.def", "CLASS Bad\nCLASS Other\n")), "2:1 ORG103 a .def holds one class; Bad is declared on line 1")
+        r->expectString("a name that isn't the file's", k->only(k->parseOne("Bad.def", "CLASS Good\n")), "1:7 ORG104 class Good is in Bad.def")
+        r->expectString("an attribute with no name", k->only(k->parseOne("Bad.def", "CLASS Bad\nATTRIBUTE string\n")), "2:11 ORG105 ATTRIBUTE needs a type and a name")
+        r->expectString("ONE or MANY missing", k->only(k->parseOne("Bad.def", "CLASS Bad\nRELATIONSHIP Location home\n")), "2:14 ORG106 RELATIONSHIP needs ONE or MANY, a class and a name")
+        r->expectString("a bad length", k->only(k->parseOne("Bad.def", "CLASS Bad\nATTRIBUTE string[x] code\n")), "2:11 ORG107 the length in 'string[x]' must be a positive whole number")
+        r->expectString("a zero length", k->only(k->parseOne("Bad.def", "CLASS Bad\nATTRIBUTE string[0] code\n")), "2:11 ORG107 the length in 'string[0]' must be a positive whole number")
+        r->expectString("words left over", k->only(k->parseOne("Bad.def", "CLASS Bad\nATTRIBUTE string code extra\n")), "2:23 ORG108 'extra' is left over at the end of the line")
+        r->expectString("an unknown option", k->only(k->parseOne("Bad.def", "CLASS Bad\nRELATIONSHIP ONE Location home [CASCADE]\n")), "2:32 ORG108 '[CASCADE]' is left over at the end of the line")
+        r->expectString("MANDATORY on an attribute", k->only(k->parseOne("Bad.def", "CLASS Bad\nMANDATORY ATTRIBUTE string code\n")), "2:1 ORG109 MANDATORY marks a RELATIONSHIP; an ATTRIBUTE is REQUIRED")
+        r->expectString("REQUIRED on a relationship", k->only(k->parseOne("Bad.def", "CLASS Bad\nREQUIRED RELATIONSHIP ONE Location home\n")), "2:1 ORG109 REQUIRED marks an ATTRIBUTE; a RELATIONSHIP is MANDATORY")
+        r->expectString("SUBCLASS in a concrete class", k->only(k->parseOne("Bad.def", "CLASS Bad\nSUBCLASS Other\n")), "2:1 ORG110 SUBCLASS belongs in an ABSTRACT CLASS")
+        r->expectString("an empty file", k->only(k->parseOne("Bad.def", "\n// nothing\n")), "1:1 ORG102 the first declaration must be CLASS or ABSTRACT CLASS")
+        Diagnostics d5 := k->parseOne("Bad.def", "CLASS Bad\nATRIBUTE x\nINDX y\n")
+        r->expectInt("every error in a file is reported", d5->count(), 2)
+        r->expectString("rendered in CES form", d5->renderAt(0), "Bad.def:2:1: error ORG101: 'ATRIBUTE' is not a .def keyword\n  remedy: a line starts with CLASS, ABSTRACT CLASS, SUBCLASS, PARENT, [REQUIRED] ATTRIBUTE, [MANDATORY] RELATIONSHIP, INDEX or UNIQUE INDEX")
+    }
+}

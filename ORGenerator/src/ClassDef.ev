@@ -1,0 +1,115 @@
+// ClassDef.ev — one .def file: a class and its lines.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS ClassDef IMPLEMENTS Cloneable {
+    // The class's name, from its CLASS line; "" until one is read.
+    String name
+    // The .def file's name, as the parser was given it.
+    String file
+    // Whether the class was declared ABSTRACT CLASS.
+    boolean isAbstract
+    // The PARENT class's name, as written; never checked.
+    String parent           // "" when there's no PARENT line
+    // The SUBCLASS names, in .def order.
+    INTERNAL String[] subclasses
+    // The ATTRIBUTE lines, in .def order.
+    INTERNAL Array[AttributeDef] attributes
+    // The RELATIONSHIP lines, ONE and MANY together, in .def order.
+    INTERNAL Array[RelationshipDef] relationships
+    // The INDEX and UNIQUE INDEX lines, in .def order.
+    INTERNAL Array[IndexDef] indexes
+    // The 1-based line of the class's declaration.
+    int32 line              // the CLASS line
+    // The 1-based column where the class's name starts.
+    int32 nameColumn
+    // The 1-based line of the PARENT line; 0 when there is none.
+    int32 parentLine
+    // The 1-based column where the PARENT name starts; 0 when there is none.
+    int32 parentColumn
+    // Each SUBCLASS's line, parallel to subclasses.
+    INTERNAL int32[] subclassLines
+    // Each SUBCLASS name's column, parallel to subclasses.
+    INTERNAL int32[] subclassColumns
+
+    /// Creates an empty, concrete class with no name, file, parent or lines.
+    INIT() {
+        .name = ""
+        .file = ""
+        .isAbstract = FALSE
+        .parent = ""
+        .subclasses := CREATE String[](0)
+        .attributes := CREATE Array[AttributeDef]()
+        .relationships := CREATE Array[RelationshipDef]()
+        .indexes := CREATE Array[IndexDef]()
+        .line = 0
+        .nameColumn = 0
+        .parentLine = 0
+        .parentColumn = 0
+        .subclassLines := CREATE int32[](0)
+        .subclassColumns := CREATE int32[](0)
+    }
+
+    /// Returns a deep copy, field by field.
+    ///
+    /// Fails:   never.
+    AUTO METHOD clone() { }
+
+    /// The number of ATTRIBUTE lines.
+    ///
+    /// Fails:   never.
+    METHOD attributeCount() RETURNS int64 { RETURN (.attributes->size()) }
+    /// The number of RELATIONSHIP lines, ONE and MANY together.
+    ///
+    /// Fails:   never.
+    METHOD relationshipCount() RETURNS int64 { RETURN (.relationships->size()) }
+    /// The number of INDEX and UNIQUE INDEX lines.
+    ///
+    /// Fails:   never.
+    METHOD indexCount() RETURNS int64 { RETURN (.indexes->size()) }
+    /// The number of SUBCLASS lines.
+    ///
+    /// Fails:   never.
+    METHOD subclassCount() RETURNS int64 { RETURN (.subclasses.length) }
+    /// Returns a copy of the i-th SUBCLASS name, in .def order.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< subclassCount().
+    METHOD subclassAt(int64 i) RETURNS String { RETURN (DUPLICATE .subclasses[i]) }
+
+    /// Records a SUBCLASS line: a copy of name, and where it was written.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD addSubclass(REFERENCE String name, int32 line, int32 column) {
+        .subclasses[.subclasses.length] := DUPLICATE name
+        .subclassLines[.subclassLines.length] = line
+        .subclassColumns[.subclassColumns.length] = column
+    }
+
+    /// The i-th ATTRIBUTE line, in .def order, borrowed.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< attributeCount().
+    METHOD attributeAt(int64 i) RETURNS REFERENCE AttributeDef {
+        REFERENCE AttributeDef a =@ .attributes[i]
+        RETURN (a)
+    }
+
+    /// The i-th RELATIONSHIP line, in .def order, borrowed.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< relationshipCount().
+    METHOD relationshipAt(int64 i) RETURNS REFERENCE RelationshipDef {
+        REFERENCE RelationshipDef rel =@ .relationships[i]
+        RETURN (rel)
+    }
+
+    /// The i-th INDEX line, in .def order, borrowed.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< indexCount().
+    METHOD indexAt(int64 i) RETURNS REFERENCE IndexDef {
+        REFERENCE IndexDef x =@ .indexes[i]
+        RETURN (x)
+    }
+}

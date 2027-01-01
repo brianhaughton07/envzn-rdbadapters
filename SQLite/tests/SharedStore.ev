@@ -1,0 +1,53 @@
+// SharedStore.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// V2 Phase 5's pattern for sharing ONE connection between tasks: a SHARED
+// CLASS monitor owns the Database and takes its Lock around every call. It is
+// the caller's code, not the module's; the test proves the pattern holds.
+SHARED CLASS SharedStore IMPLEMENTS Shareable {
+    PRIVATE SQLite::Database db
+    PRIVATE Lock lock
+
+    INIT() {
+        .db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        .lock := CREATE Lock()
+    }
+
+    MODIFY METHOD open() RETURNS STATUS {
+        STATUS result = SUCCESS
+        SYNCHRONIZED .lock {
+            result = .db->connect()
+        }
+        RETURN (result)
+    }
+
+    METHOD run(REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        SYNCHRONIZED .lock {
+            IF .db->exec(sql INTO SQLite::DBString) THEN { ok = TRUE }
+        }
+        RETURN (ok)
+    }
+
+    METHOD count(REFERENCE String sql) RETURNS int64 {
+        int64 n = -1
+        SYNCHRONIZED .lock {
+            SQLite::Statement q := CREATE SQLite::Statement()
+            IF .db->prepare(sql INTO SQLite::DBString) THEN { q := $= }
+            boolean more = FALSE
+            IF q->step() THEN { more = $= }
+            IF more THEN {
+                SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+                IF row->getInt64(0) THEN { n = $= }
+            }
+        }
+        RETURN (n)
+    }
+
+    METHOD shareableKind() RETURNS String { RETURN ("SharedStore") }
+}

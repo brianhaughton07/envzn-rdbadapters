@@ -1,0 +1,171 @@
+// DBString.ev — DBString, immutable UTF-8 text in the form sqlite3 reads and writes.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLite
+
+/// Immutable text in sqlite3's own encoding: UTF-8 code units in a `char8[]`.
+/// `String` is char32, so every crossing to sqlite3 would transcode; a `DBString`
+/// is transcoded once, when it is made, and then crosses as-is. The storage always
+/// ends in one NUL unit that `length()` does not count, so C reads it as a C
+/// string, and a `Statement` can hold a bound `DBString` for as long as sqlite3
+/// keeps a pointer into it (`SQLITE_STATIC`).
+///
+/// In: `s INTO DBString`, `bb INTO DBString` (total; DBStringConverter.ev).
+/// Out: `->toByteBuffer()` and `->toString()`, built with DynamicByteBuffer /
+/// DynamicString; both pipe-XOR (toString FAILs on invalid UTF-8, either on OOM).
+CLASS DBString IMPLEMENTS Cloneable, Equatable OF DBString {
+    // The UTF-8 code units, then one NUL terminator that length() does not count.
+    PRIVATE char8[] units
+
+    /// Creates the empty text.
+    INIT() {
+        .units[.units.length] = 0x00 INTO char8
+    }
+
+    /// Creates a copy of `utf8` (UTF-8 code units, no terminating NUL) and terminates it.
+    ///
+    /// The units are not checked: invalid UTF-8 or an embedded NUL is stored as given.
+    INIT(REFERENCE char8[] utf8) {
+        FOR (int64 i = 0; i < utf8.length; i++) {
+            .units[.units.length] = utf8[i]
+        }
+        .units[.units.length] = 0x00 INTO char8
+    }
+
+    /// Returns a copy that shares no storage with this one.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD clone() RETURNS DBString {
+        int64 n = .units.length - 1
+        char8[] utf8 = CREATE(n)
+        FOR (int64 i = 0; i < n; i++) {
+            utf8[utf8.length] = .units[i]
+        }
+        DBString result := CREATE(utf8)
+        RETURN (result)
+    }
+
+    /// Returns the length in UTF-8 code units (bytes), not counting the terminator.
+    ///
+    /// Fails:   never.
+    METHOD length() RETURNS int64 {
+        RETURN (.units.length - 1)
+    }
+
+    /// Whether the text holds no code units.
+    ///
+    /// Fails:   never.
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.units.length == 1)
+    }
+
+    /// Whether other holds the same bytes, compared byte for byte.
+    ///
+    /// No Unicode normalization: two spellings of one character are unequal.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
+    METHOD equals(REFERENCE DBString other) RETURNS boolean {
+        IF .length() != other->length() THEN { RETURN (FALSE) }
+        REFERENCE char8[] theirs =@ other->data()
+        FOR (int64 i = 0; i < .units.length; i++) {
+            IF .units[i] != theirs[i] THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    /// Returns the code units INCLUDING the terminator — the buffer handed to sqlite3.
+    ///
+    /// Fails:   never.
+    INTERNAL METHOD data() RETURNS REFERENCE char8[] {
+        RETURN (.units)
+    }
+
+    /// Returns the bytes, without the terminator.
+    ///
+    /// Returns: the bytes as stored, valid UTF-8 or not.
+    /// Cost:    O(n).
+    /// Fails:   never — DynamicByteBuffer.append(binary) never fails, so the
+    ///          FAILURE arm is not reached today.
+    METHOD toByteBuffer() RETURNS (ByteBuffer result | STATUS status) {
+        DynamicByteBuffer out := CREATE()
+        int64 n = .units.length - 1
+        FOR (int64 i = 0; i < n; i++) {
+            STATUS appended = out->append(.units[i] INTO binary)
+            IF appended IS FAILURE THEN {
+                status = appended
+                RETURN (status)
+            }
+        }
+        result := out->toByteBuffer()
+        RETURN (result)
+    }
+
+    /// Returns the text as a `String`, decoded from UTF-8 here.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE on a malformed sequence, an overlong form, a surrogate,
+    ///          or a code point past U+10FFFF (the message names the byte offset);
+    ///          and, from DynamicString.append, on a code point that is not valid
+    ///          String text: a noncharacter, or a control other than tab, LF, VT,
+    ///          FF, CR and NEL — so an embedded NUL fails too.
+    METHOD toString() RETURNS (String result | STATUS status) {
+        DynamicString out := CREATE()
+        int64 n = .units.length - 1
+        int64 i = 0
+        WHILE i < n DO {
+            int32 lead := .units[i] INTO int32
+            int32 cp = 0
+            int64 extra = 0
+            int32 least = 0
+            IF lead < 0x80 THEN { cp = lead }
+            ELSE IF (lead >= 0xC2) AND (lead <= 0xDF) THEN {
+                cp = lead BAND 0x1F
+                extra = 1
+                least = 0x80
+            }
+            ELSE IF (lead >= 0xE0) AND (lead <= 0xEF) THEN {
+                cp = lead BAND 0x0F
+                extra = 2
+                least = 0x800
+            }
+            ELSE IF (lead >= 0xF0) AND (lead <= 0xF4) THEN {
+                cp = lead BAND 0x07
+                extra = 3
+                least = 0x10000
+            }
+            ELSE {
+                status = FAILURE(("DBString->toString(): byte $1 is not a UTF-8 lead byte")->format(i))
+                RETURN (status)
+            }
+            IF i + extra >= n + 1 THEN {
+                status = FAILURE(("DBString->toString(): the sequence at byte $1 is cut short")->format(i))
+                RETURN (status)
+            }
+            FOR (int64 k = 1; k <= extra; k++) {
+                int32 cont := .units[i + k] INTO int32
+                IF (cont < 0x80) OR (cont > 0xBF) THEN {
+                    status = FAILURE(("DBString->toString(): byte $1 is not a UTF-8 continuation byte")->format(i + k))
+                    RETURN (status)
+                }
+                cp = (cp LSHIFT 6) BOR (cont BAND 0x3F)
+            }
+            IF (cp < least) OR (cp > 0x10FFFF) OR ((cp >= 0xD800) AND (cp <= 0xDFFF)) THEN {
+                status = FAILURE(("DBString->toString(): the sequence at byte $1 is not a valid code point")->format(i))
+                RETURN (status)
+            }
+            STATUS appended = out->append(cp INTO char32)
+            IF appended IS FAILURE THEN {
+                status = appended
+                RETURN (status)
+            }
+            i = i + extra + 1
+        }
+        result := out->toString()
+        RETURN (result)
+    }
+}

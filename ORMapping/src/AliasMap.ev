@@ -1,0 +1,58 @@
+// AliasMap.ev — the session-local keys a flush has replaced with minted identities.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// Handed to each Rep at the flush, so a link to an object added in the same transaction
+/// (which holds that object's session-local key) can be rewritten to the identity its
+/// insert minted (ormapping-design.md §3.4). A copy of the Cache's aliases, taken after the
+/// identities are minted and before anything is written.
+CLASS AliasMap {
+    // The session-local keys, as uint128 values; `to[i]` is what `from[i]` became.
+    PRIVATE uint128[] from
+    // The minted identities, parallel to `from`.
+    PRIVATE uint128[] to
+
+    /// Creates an empty map.
+    INIT() {
+        .from := CREATE uint128[](0)
+        .to := CREATE uint128[](0)
+    }
+
+    /// Records that session-local key `local` became `minted`.
+    ///
+    /// Duplicates are not checked; `resolve()` answers with the first pair recorded.
+    ///
+    /// Fails:   never.
+    INTERNAL MODIFY METHOD put(uint128 local, uint128 minted) {
+        .from[.from.length] = local
+        .to[.to.length] = minted
+    }
+
+    /// Returns a session-local key replaced by its minted identity; any other identity as is.
+    ///
+    /// A session-local key with no recorded alias (an object not yet inserted) is returned
+    /// unchanged.
+    ///
+    /// Cost:    O(n) in the aliases recorded.
+    /// Fails:   never.
+    METHOD resolve(ObjectIdentity id) RETURNS ObjectIdentity {
+        IF id->isSessionLocal() THEN {
+            FOR (int64 i = 0; i < .from.length; i++) {
+                IF .from[i] == id.oid THEN {
+                    ObjectIdentity minted := CREATE ObjectIdentity(.to[i])
+                    RETURN (minted)
+                }
+            }
+        }
+        RETURN (id)
+    }
+
+    /// Returns how many aliases the map holds.
+    ///
+    /// Fails:   never.
+    METHOD size() RETURNS int64 { RETURN (.from.length) }
+}

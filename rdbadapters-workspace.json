@@ -1,0 +1,9 @@
+{
+  "workspace": "rdbadapters",
+  "description": "Relational-database adapters \u2014 the modules that speak to an external RDBMS. A SEPARATE workspace because it ships as its own bundle, like data-science and finance. Build with `epm build rdbadapters`. SQLite is the first member; ORMapping and MySQL follow. This replaces the single-module `envzn-sqlite` repo, which could never have held the other two.",
+  "members": [
+    "SQLite",
+    "ORMapping",
+    "ORGenerator"
+  ]
+}

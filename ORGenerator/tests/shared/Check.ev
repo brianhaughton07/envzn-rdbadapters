@@ -1,0 +1,25 @@
+// Check.ev — helpers the parse and validate tests share.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS Check {
+    INIT() { }
+
+    /// The one diagnostic's "line:column code message", or a count if there isn't exactly one.
+    METHOD only(REFERENCE Diagnostics d) RETURNS String {
+        IF d->count() != 1 THEN { RETURN (("$1 diagnostics: $2")->format(d->count(), d->render())) }
+        RETURN (d->summaryAt(0))
+    }
+
+    /// Parses `text` as `file` and validates it alone; the diagnostics.
+    METHOD parseOne(REFERENCE String file, REFERENCE String text) RETURNS Diagnostics {
+        Diagnostics d := CREATE Diagnostics()
+        DefParser p := CREATE DefParser()
+        ClassDef c := p->parse(file, text, d)
+        RETURN (d)
+    }
+}

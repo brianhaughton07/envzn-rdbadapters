@@ -1,0 +1,4 @@
+CLASS Crew
+ATTRIBUTE text pilots                         // names
+ATTRIBUTE text attendants                     // names
+RELATIONSHIP ONE Location location

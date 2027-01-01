@@ -1,0 +1,692 @@
+// Statement.ev — Statement, a prepared SQL statement: bind parameters, execute, step rows.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLite
+
+// A prepared statement (DESIGN.md §3.3). The sqlite3_stmt* persists in an
+// `opaque` field, as Database's sqlite3* does; the connection is reached through
+// sqlite3_db_handle(stmt) when a message is needed, so a Statement stores no
+// Database. Text binds use SQLITE_STATIC — sqlite3 keeps the caller's pointer
+// until that parameter is rebound, the bindings are cleared, or the statement
+// is finalized — and this class keeps each bound DBString in `.texts` for
+// exactly that window (DESIGN.md §5.5). CLEANUP finalizes before the fields
+// are destroyed (I.I.vii), so no pointer sqlite3 holds outlives its bytes.
+// FOREIGN scope is per file (bind-spec §8), so the handles, constants and binds
+// shared with Database.ev are declared again here; the declarations must agree.
+FOREIGN_TYPE BIND (sqlite3 *) SQLITE3
+FOREIGN_TYPE BIND (sqlite3_stmt *) SQLITE3_STMT
+FOREIGN_TYPE BIND (sqlite3_destructor_type) Destructor
+
+FOREIGN BIND CONSTANT int32 SQLITE_OK
+FOREIGN BIND CONSTANT int32 SQLITE_ROW
+FOREIGN BIND CONSTANT int32 SQLITE_DONE
+FOREIGN BIND CONSTANT int32 SQLITE_TOOBIG
+FOREIGN BIND CONSTANT int32 SQLITE_RANGE
+
+FOREIGN_TYPE BIND (const char *) CStr
+FOREIGN BIND CONSTANT int32 SQLITE_MISUSE
+FOREIGN BIND sqlite3_prepare_v2(SQLITE3 db, char8[] sql, int32 nbyte, LOAD SQLITE3_STMT stmt, LOAD CStr tail) RETURNS int32
+FOREIGN BIND sqlite3_sql(SQLITE3_STMT stmt) RETURNS String
+FOREIGN BIND sqlite3_errmsg(SQLITE3 db) RETURNS String
+FOREIGN BIND sqlite3_extended_errcode(SQLITE3 db) RETURNS int32
+FOREIGN BIND sqlite3_changes(SQLITE3 db) RETURNS int32
+FOREIGN BIND sqlite3_step(SQLITE3_STMT stmt) RETURNS int32
+FOREIGN BIND sqlite3_finalize(SQLITE3_STMT stmt) RETURNS int32
+
+FOREIGN BIND sqlite3_db_handle(SQLITE3_STMT stmt) RETURNS SQLITE3
+FOREIGN BIND sqlite3_bind_parameter_count(SQLITE3_STMT stmt) RETURNS int32
+FOREIGN BIND sqlite3_bind_text(SQLITE3_STMT stmt, int32 idx, char8[] text, int32 nbyte, Destructor d) RETURNS int32
+FOREIGN BIND sqlite3_bind_int64(SQLITE3_STMT stmt, int32 idx, int64 v) RETURNS int32
+FOREIGN BIND sqlite3_bind_double(SQLITE3_STMT stmt, int32 idx, float64 v) RETURNS int32
+FOREIGN BIND sqlite3_bind_null(SQLITE3_STMT stmt, int32 idx) RETURNS int32
+FOREIGN BIND sqlite3_reset(SQLITE3_STMT stmt) RETURNS int32
+FOREIGN BIND sqlite3_clear_bindings(SQLITE3_STMT stmt) RETURNS int32
+FOREIGN BIND sqlite3_column_count(SQLITE3_STMT stmt) RETURNS int32
+
+// Reading the current row (Phase 4). sqlite3 hands back a pointer into its
+// copy of the row, valid until the next step, and column_bytes gives the
+// length. A byte copy moves it into an Envzn buffer: a LOAD array is C's own
+// storage, and a binding with no `count` return fills its bound (I.N (h.iii)),
+// so `n` bytes land and the array's length is `n`. The return is passed
+// through. Text is copied with memmove, not memcpy, because one file may bind
+// a C name only once (gh #455) and memcpy is kept for blobs (Phase 5); for
+// non-overlapping runs the two are the same copy. Embedded NULs survive.
+// Column names are short `const char *`, so they cross as `RETURNS String`.
+FOREIGN_TYPE BIND (const unsigned char *) CText
+FOREIGN BIND CONSTANT int32 SQLITE_NULL
+FOREIGN BIND CONSTANT int32 SQLITE_MISMATCH
+FOREIGN BIND sqlite3_column_type(SQLITE3_STMT stmt, int32 col) RETURNS int32
+FOREIGN BIND sqlite3_column_int64(SQLITE3_STMT stmt, int32 col) RETURNS int64
+FOREIGN BIND sqlite3_column_double(SQLITE3_STMT stmt, int32 col) RETURNS float64
+FOREIGN BIND sqlite3_column_text(SQLITE3_STMT stmt, int32 col) RETURNS CText
+FOREIGN BIND sqlite3_column_bytes(SQLITE3_STMT stmt, int32 col) RETURNS int32
+FOREIGN BIND memmove(LOAD char8[] dst, CText src, C.size_t n) RETURNS UNSAFE.HANDLE
+FOREIGN BIND sqlite3_column_name(SQLITE3_STMT stmt, int32 col) RETURNS String
+// Column metadata. The last two need SQLITE_ENABLE_COLUMN_METADATA (SQLite.json).
+// Each returns NULL for a column with no source; the String bind reads NULL as "".
+FOREIGN BIND sqlite3_column_decltype(SQLITE3_STMT stmt, int32 col) RETURNS String
+FOREIGN BIND sqlite3_column_table_name(SQLITE3_STMT stmt, int32 col) RETURNS String
+FOREIGN BIND sqlite3_column_origin_name(SQLITE3_STMT stmt, int32 col) RETURNS String
+
+// Blobs (Phase 5). A bound blob is the Statement's own ByteBuffer copy, read by
+// sqlite3 at step() under SQLITE_STATIC, as text is. A zero-length blob binds
+// through bind_zeroblob: bind_blob with no bytes would store SQL NULL. A read
+// copies column_blob's bytes with memcpy, exactly as text uses memmove.
+FOREIGN_TYPE BIND (const void *) CBlob
+FOREIGN BIND sqlite3_bind_blob(SQLITE3_STMT stmt, int32 idx, binary[] data, int32 nbyte, Destructor d) RETURNS int32
+FOREIGN BIND sqlite3_bind_zeroblob(SQLITE3_STMT stmt, int32 idx, int32 n) RETURNS int32
+FOREIGN BIND sqlite3_bind_zeroblob64(SQLITE3_STMT stmt, int32 idx, uint64 n) RETURNS int32
+FOREIGN BIND sqlite3_column_blob(SQLITE3_STMT stmt, int32 col) RETURNS CBlob
+FOREIGN BIND memcpy(LOAD binary[] dst, CBlob src, C.size_t n) RETURNS UNSAFE.HANDLE
+
+/// A prepared statement, made by `Database->prepare(sql)`. Parameter indices are
+/// 1-based, as in sqlite3. Every fallible call returns `STATUS`; nothing PANICs.
+CLASS Statement {
+    // The sqlite3_stmt*, empty until compile() succeeds; CLEANUP finalizes it.
+    PRIVATE opaque stmt
+    // How many parameters the compiled SQL has (0 until compiled).
+    int32 paramCount
+    // One slot per parameter: the text bound there, or an empty DBString if none is.
+    PRIVATE DBString[] texts      // the DBString bound at index i+1, kept alive for sqlite3
+    // One slot per parameter: the blob bound there, or an empty ByteBuffer if none is.
+    PRIVATE ByteBuffer[] blobs    // the blob bound at index i+1, kept alive for sqlite3
+    // Whether sqlite3 has a current row to read.
+    PRIVATE boolean onRow         // TRUE between a step() that found a row and the next step / reset
+    // The cursor position, counted; SqlRow compares it to refuse stale reads.
+    PRIVATE int64 generation      // bumped by every step / reset / execute: a SqlRow made before is stale
+
+    /// Creates an uncompiled statement; `Database->prepare` compiles it.
+    ///
+    /// An uncompiled statement has no parameters and no columns, and stepping it fails.
+    INIT() {
+        .paramCount = 0
+        .onRow = FALSE
+        .generation = 0
+    }
+
+    /// Compiles the first statement of `sql` on the connection `db` lends (Database->prepare).
+    ///
+    /// The connection is borrowed for the call, never kept. Text after the first statement
+    /// is ignored.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when the statement is already compiled or
+    ///          `sql` holds no statement (empty, whitespace or a comment); SQLITE_TOOBIG
+    ///          when `sql` is longer than int32 bytes; otherwise sqlite3's message and
+    ///          extended code when sqlite3_prepare_v2 refuses it (a syntax error, a
+    ///          missing table).
+    INTERNAL MODIFY METHOD compile(REFERENCE opaque db, REFERENCE DBString sql) RETURNS STATUS {
+        IF .stmt->loaded() THEN {
+            RETURN (FAILURE("the statement is already compiled", FOREIGN::SQLITE_MISUSE))
+        }
+        int32 nbyte = 0
+        IF sql->length() AS int32 THEN { nbyte = $= }
+        ELSE {
+            RETURN (FAILURE("SQL text is longer than sqlite3 accepts", FOREIGN::SQLITE_TOOBIG))
+        }
+        int32 rc = FOREIGN::SQLITE_OK
+        String why = ""
+        UNSAFE {
+            SQLITE3_STMT handle
+            CStr tail
+            rc = FOREIGN::sqlite3_prepare_v2(db, sql->data(), nbyte, handle, tail)
+            IF rc != FOREIGN::SQLITE_OK THEN {
+                why := FOREIGN::sqlite3_errmsg(db)
+                rc = FOREIGN::sqlite3_extended_errcode(db)
+            }
+            ELSE {
+                String text := FOREIGN::sqlite3_sql(handle)
+                IF text->isEmpty() THEN {
+                    why := "the SQL text holds no statement"
+                    rc = FOREIGN::SQLITE_MISUSE
+                }
+                ELSE {
+                    .stmt = handle
+                    .paramCount = FOREIGN::sqlite3_bind_parameter_count(handle)
+                }
+            }
+        }
+        IF rc != FOREIGN::SQLITE_OK THEN { RETURN (FAILURE(why, rc)) }
+        FOR (int64 i = 0; i < .paramCount; i++) {
+            .texts[.texts.length] := CREATE DBString()
+            .blobs[.blobs.length] := CREATE ByteBuffer()
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Returns how many `?` parameters the statement has; 0 when it is not compiled.
+    ///
+    /// Fails:   never.
+    METHOD parameterCount() RETURNS int32 {
+        RETURN (.paramCount)
+    }
+
+    /// Returns how many columns a result row has; 0 for a statement that returns no rows
+    /// or is not compiled.
+    ///
+    /// Fails:   never.
+    METHOD columnCount() RETURNS int32 {
+        int32 n = 0
+        UNSAFE { n = FOREIGN::sqlite3_column_count(.stmt) }
+        RETURN (n)
+    }
+
+    /// Binds a copy of `value` to parameter `index` (1-based), replacing what was bound there.
+    ///
+    /// The Statement keeps the copy alive until the parameter is rebound or cleared, so the
+    /// caller's DBString may change or go away before step() (sqlite3 binds it with
+    /// SQLITE_STATIC, reading it in place).
+    ///
+    /// Expects: the statement has not been stepped since it was compiled or last reset
+    ///          (execute() resets for you); sqlite3 refuses a bind on a running one.
+    /// Fails:   STATUS FAILURE (SQLITE_RANGE) when `index` is outside 1 .. parameterCount();
+    ///          sqlite3's message and extended code when sqlite3 refuses the bind
+    ///          (SQLITE_MISUSE on a running statement, SQLITE_TOOBIG past its length
+    ///          limit). A text longer than int32 bytes fails too, but its STATUS carries
+    ///          the connection's last error, not SQLITE_TOOBIG.
+    MODIFY METHOD bindText(int32 index, REFERENCE DBString value) RETURNS STATUS {
+        IF NOT .inRange(index) THEN { RETURN (.outOfRange(index)) }
+        // Keep our own copy first: sqlite3 will read it at step(), after the
+        // caller's value may be gone. The previous copy at this index is
+        // released here and replaced by the bind below before sqlite3 reads again.
+        .texts[index - 1] := DUPLICATE value
+        .blobs[index - 1] := CREATE ByteBuffer()
+        int32 rc = 0
+        UNSAFE {
+            Destructor keepPointer
+            REFERENCE char8[] units =@ .texts[index - 1]->data()
+            int64 len64 = .texts[index - 1]->length()
+            int32 nbyte = 0
+            IF len64 AS int32 THEN { nbyte = $= }
+            ELSE { rc = FOREIGN::SQLITE_TOOBIG }
+            IF rc == 0 THEN {
+                rc = FOREIGN::sqlite3_bind_text(.stmt, index, units, nbyte, keepPointer)
+            }
+        }
+        RETURN (.statusOf(rc))
+    }
+
+    /// Binds a copy of `data` to parameter `index` (1-based), replacing what was bound there.
+    ///
+    /// The copy is kept alive as bindText's is, so the caller's array may change or go away
+    /// before step(). A zero-length array binds an empty blob, not NULL.
+    ///
+    /// Expects: the statement has not been stepped since it was compiled or last reset.
+    /// Fails:   STATUS FAILURE (SQLITE_RANGE) when `index` is outside 1 .. parameterCount();
+    ///          sqlite3's message and extended code when sqlite3 refuses the bind. Data
+    ///          longer than int32 bytes fails too, but its STATUS carries the
+    ///          connection's last error, not SQLITE_TOOBIG.
+    MODIFY METHOD bindBlob(int32 index, REFERENCE binary[] data) RETURNS STATUS {
+        IF NOT .inRange(index) THEN { RETURN (.outOfRange(index)) }
+        .texts[index - 1] := CREATE DBString()
+        .blobs[index - 1] := CREATE ByteBuffer(data)
+        int32 rc = 0
+        UNSAFE {
+            Destructor keepPointer
+            REFERENCE binary[] bytes =@ .blobs[index - 1]->data()
+            int32 nbyte = 0
+            IF bytes.length AS int32 THEN { nbyte = $= }
+            ELSE { rc = FOREIGN::SQLITE_TOOBIG }
+            IF rc == 0 THEN {
+                IF nbyte == 0 THEN { rc = FOREIGN::sqlite3_bind_zeroblob(.stmt, index, 0) }
+                ELSE { rc = FOREIGN::sqlite3_bind_blob(.stmt, index, bytes, nbyte, keepPointer) }
+            }
+        }
+        RETURN (.statusOf(rc))
+    }
+
+    /// Binds a blob of `size` zero bytes to parameter `index` (1-based).
+    ///
+    /// This is the space a `Blob` then writes into, since a blob never grows.
+    ///
+    /// Expects: the statement has not been stepped since it was compiled or last reset.
+    /// Fails:   STATUS FAILURE (SQLITE_RANGE) when `index` is out of range; SQLITE_MISUSE for
+    ///          a negative `size`; sqlite3's SQLITE_TOOBIG for a size past its length
+    ///          limit, and its message and code for any other refusal.
+    MODIFY METHOD bindZeroBlob(int32 index, int64 size) RETURNS STATUS {
+        IF NOT .inRange(index) THEN { RETURN (.outOfRange(index)) }
+        IF size < 0 THEN {
+            RETURN (FAILURE(("a blob cannot have $1 bytes")->format(size), FOREIGN::SQLITE_MISUSE))
+        }
+        .texts[index - 1] := CREATE DBString()
+        .blobs[index - 1] := CREATE ByteBuffer()
+        uint64 n = 0
+        IF size AS uint64 THEN { n = $= }
+        int32 rc = 0
+        UNSAFE { rc = FOREIGN::sqlite3_bind_zeroblob64(.stmt, index, n) }
+        RETURN (.statusOf(rc))
+    }
+
+    /// Binds `value` to parameter `index` (1-based), replacing what was bound there.
+    ///
+    /// Expects: the statement has not been stepped since it was compiled or last reset.
+    /// Fails:   STATUS FAILURE (SQLITE_RANGE) when `index` is out of range; sqlite3's
+    ///          message and extended code when sqlite3 refuses the bind.
+    MODIFY METHOD bindInt64(int32 index, int64 value) RETURNS STATUS {
+        IF NOT .inRange(index) THEN { RETURN (.outOfRange(index)) }
+        .texts[index - 1] := CREATE DBString()
+        .blobs[index - 1] := CREATE ByteBuffer()
+        int32 rc = 0
+        UNSAFE { rc = FOREIGN::sqlite3_bind_int64(.stmt, index, value) }
+        RETURN (.statusOf(rc))
+    }
+
+    /// Binds `value` to parameter `index` (1-based), replacing what was bound there.
+    ///
+    /// Expects: the statement has not been stepped since it was compiled or last reset.
+    /// Fails:   STATUS FAILURE (SQLITE_RANGE) when `index` is out of range; sqlite3's
+    ///          message and extended code when sqlite3 refuses the bind.
+    MODIFY METHOD bindFloat64(int32 index, float64 value) RETURNS STATUS {
+        IF NOT .inRange(index) THEN { RETURN (.outOfRange(index)) }
+        .texts[index - 1] := CREATE DBString()
+        .blobs[index - 1] := CREATE ByteBuffer()
+        int32 rc = 0
+        UNSAFE { rc = FOREIGN::sqlite3_bind_double(.stmt, index, value) }
+        RETURN (.statusOf(rc))
+    }
+
+    /// Binds SQL NULL to parameter `index` (1-based), replacing what was bound there.
+    ///
+    /// Expects: the statement has not been stepped since it was compiled or last reset.
+    /// Fails:   STATUS FAILURE (SQLITE_RANGE) when `index` is out of range; sqlite3's
+    ///          message and extended code when sqlite3 refuses the bind.
+    MODIFY METHOD bindNull(int32 index) RETURNS STATUS {
+        IF NOT .inRange(index) THEN { RETURN (.outOfRange(index)) }
+        .texts[index - 1] := CREATE DBString()
+        .blobs[index - 1] := CREATE ByteBuffer()
+        int32 rc = 0
+        UNSAFE { rc = FOREIGN::sqlite3_bind_null(.stmt, index) }
+        RETURN (.statusOf(rc))
+    }
+
+    /// Runs a statement that returns no rows (INSERT / UPDATE / DELETE), then resets it so it
+    /// can run again; the bindings are kept.
+    ///
+    /// A statement that does return rows is stepped through to the end, its rows dropped.
+    ///
+    /// Returns: sqlite3_changes() once it is done: the rows this statement changed when it
+    ///          is an INSERT, UPDATE or DELETE; for any other kind, the count left by the
+    ///          connection's last one.
+    /// Fails:   STATUS FAILURE with sqlite3's message and extended code when a step fails
+    ///          (a constraint violation, SQLITE_BUSY); the statement is reset either way.
+    ///          On a statement that was never compiled the FAILURE reads "out of memory"
+    ///          with code 7 (sqlite3's answer for a NULL connection), not SQLITE_MISUSE.
+    MODIFY METHOD execute() RETURNS (int32 rowsAffected | STATUS status) {
+        .onRow = FALSE
+        .generation = .generation + 1
+        int32 rc = 0
+        String why = ""
+        UNSAFE {
+            rc = FOREIGN::sqlite3_step(.stmt)
+            WHILE rc == FOREIGN::SQLITE_ROW DO {
+                rc = FOREIGN::sqlite3_step(.stmt)
+            }
+            IF rc == FOREIGN::SQLITE_DONE THEN {
+                rowsAffected = FOREIGN::sqlite3_changes(FOREIGN::sqlite3_db_handle(.stmt))
+                rc = FOREIGN::SQLITE_OK
+            }
+            ELSE {
+                why := FOREIGN::sqlite3_errmsg(FOREIGN::sqlite3_db_handle(.stmt))
+                rc = FOREIGN::sqlite3_extended_errcode(FOREIGN::sqlite3_db_handle(.stmt))
+            }
+            // reset() repeats the step's error code; the step's own is the one reported.
+            int32 ignored := FOREIGN::sqlite3_reset(.stmt)
+        }
+        IF rc != FOREIGN::SQLITE_OK THEN {
+            status = FAILURE(why, rc)
+            RETURN (status)
+        }
+        RETURN (rowsAffected)
+    }
+
+    /// Advances to the next result row.
+    ///
+    /// Read the row through `CREATE SqlRow(stmt)`. After the end, `reset()` before stepping
+    /// again.
+    ///
+    /// Returns: TRUE when a row is available, FALSE at the end of the result.
+    /// Fails:   STATUS FAILURE only for a genuine error, with sqlite3's message and extended
+    ///          code; there is then no current row. On a statement that was never compiled
+    ///          the FAILURE reads "out of memory" with code 7, not SQLITE_MISUSE.
+    MODIFY METHOD step() RETURNS (boolean hasRow | STATUS status) {
+        .generation = .generation + 1
+        int32 rc = 0
+        String why = ""
+        UNSAFE {
+            rc = FOREIGN::sqlite3_step(.stmt)
+            IF (rc != FOREIGN::SQLITE_ROW) AND (rc != FOREIGN::SQLITE_DONE) THEN {
+                why := FOREIGN::sqlite3_errmsg(FOREIGN::sqlite3_db_handle(.stmt))
+                rc = FOREIGN::sqlite3_extended_errcode(FOREIGN::sqlite3_db_handle(.stmt))
+            }
+        }
+        .onRow = rc == FOREIGN::SQLITE_ROW
+        IF (rc != FOREIGN::SQLITE_ROW) AND (rc != FOREIGN::SQLITE_DONE) THEN {
+            status = FAILURE(why, rc)
+            RETURN (status)
+        }
+        hasRow = .onRow
+        RETURN (hasRow)
+    }
+
+    /// Whether there is a current row: TRUE between a step() that found one and the next
+    /// step() or reset().
+    ///
+    /// Fails:   never.
+    METHOD hasCurrentRow() RETURNS boolean {
+        RETURN (.onRow)
+    }
+
+    /// Returns the name of result column `index` (0-based, as sqlite3's columns are).
+    ///
+    /// Returns: the name as the query gives it (its alias, if any); EMPTY if there is no such
+    ///          column.
+    /// Fails:   never.
+    METHOD columnName(int32 index) RETURNS DBString {
+        DBString result := EMPTY
+        IF (index >= 0) AND (index < .columnCount()) THEN {
+            String name = ""
+            UNSAFE { name := FOREIGN::sqlite3_column_name(.stmt, index) }
+            result := name INTO DBString
+        }
+        RETURN (result)
+    }
+
+    /// Returns the type result column `index` was declared with, as written in the schema
+    /// (`TEXT`, `NUMERIC(10,2)`).
+    ///
+    /// Returns: EMPTY for an expression, a column declared with no type, or no such column.
+    /// Fails:   never.
+    METHOD columnDeclaredType(int32 index) RETURNS DBString {
+        String raw = ""
+        IF (index >= 0) AND (index < .columnCount()) THEN {
+            UNSAFE { raw := FOREIGN::sqlite3_column_decltype(.stmt, index) }
+        }
+        RETURN (.metadata(raw))
+    }
+
+    /// Returns the table result column `index` is read from, through any alias, view or FROM
+    /// subquery.
+    ///
+    /// Returns: EMPTY for an expression or no such column.
+    /// Fails:   never.
+    METHOD columnTableName(int32 index) RETURNS DBString {
+        String raw = ""
+        IF (index >= 0) AND (index < .columnCount()) THEN {
+            UNSAFE { raw := FOREIGN::sqlite3_column_table_name(.stmt, index) }
+        }
+        RETURN (.metadata(raw))
+    }
+
+    /// Returns the table column result column `index` is read from, whatever its alias in
+    /// the query.
+    ///
+    /// Returns: EMPTY for an expression or no such column.
+    /// Fails:   never.
+    METHOD columnOriginName(int32 index) RETURNS DBString {
+        String raw = ""
+        IF (index >= 0) AND (index < .columnCount()) THEN {
+            UNSAFE { raw := FOREIGN::sqlite3_column_origin_name(.stmt, index) }
+        }
+        RETURN (.metadata(raw))
+    }
+
+    /// Returns `raw` as a DBString, or EMPTY when it is "".
+    ///
+    /// sqlite3's NULL arrives as "", and "" is never a type or a name, so both are EMPTY.
+    PRIVATE METHOD metadata(REFERENCE String raw) RETURNS DBString {
+        DBString result := EMPTY
+        DBString d := raw INTO DBString
+        IF NOT d->isEmpty() THEN { result := d }
+        RETURN (result)
+    }
+
+    /// Returns the 0-based index of the result column named `name`, or -1.
+    ///
+    /// Names are compared byte for byte, so case matters; with two columns of one name, the
+    /// first wins.
+    ///
+    /// Cost:    O(columns), one name copied per column tried.
+    /// Fails:   never.
+    METHOD columnIndex(REFERENCE DBString name) RETURNS int32 {
+        int32 n = .columnCount()
+        FOR (int32 i = 0; i < n; i++) {
+            DBString candidate := .columnName(i)
+            IF candidate->equals(name) THEN { RETURN (i) }
+        }
+        RETURN (-1)
+    }
+
+    // ── the current row, read by SqlRow (the View over this Statement) ─────
+    // Each checks for a current row and a real column first: sqlite3 leaves a
+    // column read with no current row undefined, so it never reaches C.
+
+    /// Returns which cursor position the statement is at.
+    ///
+    /// A SqlRow records it when it is made and refuses to read once it has moved on.
+    ///
+    /// Fails:   never.
+    INTERNAL METHOD cursorGeneration() RETURNS int64 {
+        RETURN (.generation)
+    }
+
+    /// Whether there is a current row and `index` is one of its columns.
+    ///
+    /// Fails:   never.
+    INTERNAL METHOD readable(int32 index) RETURNS boolean {
+        RETURN (.onRow AND (index >= 0) AND (index < .columnCount()))
+    }
+
+    /// Returns the FAILURE explaining why column `index` cannot be read.
+    ///
+    /// Returns: SQLITE_MISUSE when there is no current row, else SQLITE_RANGE (the column is
+    ///          out of range). Meant only for a column readable() refused.
+    /// Fails:   never.
+    INTERNAL METHOD unreadable(int32 index) RETURNS STATUS {
+        IF NOT .onRow THEN {
+            RETURN (FAILURE("there is no current row: step() has not found one", FOREIGN::SQLITE_MISUSE))
+        }
+        RETURN (FAILURE(("column $1 is out of range (0..$2)")->format(index, .columnCount() - 1), FOREIGN::SQLITE_RANGE))
+    }
+
+    /// Whether column `index` of the current row holds SQL NULL; TRUE when it cannot be read.
+    ///
+    /// Fails:   never.
+    INTERNAL METHOD columnIsNull(int32 index) RETURNS boolean {
+        IF NOT .readable(index) THEN { RETURN (TRUE) }
+        int32 kind = 0
+        UNSAFE { kind = FOREIGN::sqlite3_column_type(.stmt, index) }
+        RETURN (kind == FOREIGN::SQLITE_NULL)
+    }
+
+    /// Returns column `index` of the current row as text, copied out of sqlite3.
+    ///
+    /// Returns: EMPTY for SQL NULL, no current row, or no such column; a number in sqlite3's
+    ///          own text form.
+    /// Cost:    O(n) in the text's bytes.
+    /// Fails:   never.
+    INTERNAL METHOD columnText(int32 index) RETURNS DBString {
+        DBString result := EMPTY
+        IF NOT .columnIsNull(index) THEN {
+            char8[] units
+            UNSAFE {
+                // column_text before column_bytes: the text conversion happens
+                // first, so the count is that of the text form (sqlite3's rule).
+                CText text := FOREIGN::sqlite3_column_text(.stmt, index)
+                int64 n = FOREIGN::sqlite3_column_bytes(.stmt, index)
+                units = CREATE(n)
+                IF n > 0 THEN {
+                    UNSAFE.HANDLE copied = FOREIGN::memmove(units, text, n)
+                }
+            }
+            result := CREATE DBString(units)
+        }
+        RETURN (result)
+    }
+
+    /// Returns column `index` of the current row as bytes, copied out of sqlite3.
+    ///
+    /// Returns: zero-length for SQL NULL, an empty blob, no current row, or no such column.
+    /// Cost:    O(n) in the blob's bytes.
+    /// Fails:   never.
+    INTERNAL METHOD columnBlob(int32 index) RETURNS binary[] {
+        binary[] bytes := EMPTY
+        IF NOT .columnIsNull(index) THEN {
+            UNSAFE {
+                // column_blob before column_bytes (sqlite3's rule); a zero-length
+                // blob gives a NULL pointer, so the copy runs only when n > 0.
+                CBlob src := FOREIGN::sqlite3_column_blob(.stmt, index)
+                int64 n = FOREIGN::sqlite3_column_bytes(.stmt, index)
+                bytes := CREATE(n)
+                IF n > 0 THEN {
+                    UNSAFE.HANDLE copied = FOREIGN::memcpy(bytes, src, n)
+                }
+            }
+        }
+        RETURN (bytes)
+    }
+
+    /// Copies column `index`'s bytes into the front of the caller's `into`, and yields their
+    /// count.
+    ///
+    /// `into` is never cleared or shrunk: it grows only when a blob is longer than it, so a
+    /// buffer reused across rows costs one copy per read and no allocation or zero-fill
+    /// (X13). Clearing it first would make the copy zero-fill the whole length again on
+    /// every read.
+    ///
+    /// Returns: the byte count; 0 for SQL NULL or an empty blob.
+    /// Cost:    O(n) in the blob's bytes.
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) with no current row, (SQLITE_RANGE) for no
+    ///          such column; `into` is then untouched.
+    INTERNAL METHOD columnBlobInto(int32 index, MUTABLE REFERENCE binary[] into) RETURNS (int64 count | STATUS status) {
+        IF NOT .readable(index) THEN {
+            status = .unreadable(index)
+            RETURN (status)
+        }
+        count = 0
+        IF NOT .columnIsNull(index) THEN {
+            UNSAFE {
+                CBlob src := FOREIGN::sqlite3_column_blob(.stmt, index)
+                count = FOREIGN::sqlite3_column_bytes(.stmt, index)
+                // The copy grows `into` within its capacity; past it, grow by
+                // high-water writes first (a CREATE assigned through the
+                // reference does not lower today).
+                IF count > into.capacity THEN {
+                    binary zero = 0x00
+                    WHILE into.length < count DO { into[into.length] = zero }
+                }
+                IF count > 0 THEN {
+                    UNSAFE.HANDLE copied = FOREIGN::memcpy(into, src, count)
+                }
+            }
+        }
+        RETURN (count)
+    }
+
+    /// Returns column `index` of the current row as an int64.
+    ///
+    /// Returns: a non-integer column converted by sqlite3's own rules (a REAL truncates; text
+    ///          that does not begin with a number reads as 0).
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) with no current row, (SQLITE_RANGE) for no
+    ///          such column, (SQLITE_MISMATCH) for SQL NULL.
+    INTERNAL METHOD columnInt64(int32 index) RETURNS (int64 value | STATUS status) {
+        IF NOT .readable(index) THEN {
+            status = .unreadable(index)
+            RETURN (status)
+        }
+        IF .columnIsNull(index) THEN {
+            status = FAILURE(("column $1 is NULL")->format(index), FOREIGN::SQLITE_MISMATCH)
+            RETURN (status)
+        }
+        UNSAFE { value = FOREIGN::sqlite3_column_int64(.stmt, index) }
+        RETURN (value)
+    }
+
+    /// Returns column `index` of the current row as a float64.
+    ///
+    /// Returns: a non-float column converted by sqlite3's own rules (text that does not begin
+    ///          with a number reads as 0.0).
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) with no current row, (SQLITE_RANGE) for no
+    ///          such column, (SQLITE_MISMATCH) for SQL NULL.
+    INTERNAL METHOD columnFloat64(int32 index) RETURNS (float64 value | STATUS status) {
+        IF NOT .readable(index) THEN {
+            status = .unreadable(index)
+            RETURN (status)
+        }
+        IF .columnIsNull(index) THEN {
+            status = FAILURE(("column $1 is NULL")->format(index), FOREIGN::SQLITE_MISMATCH)
+            RETURN (status)
+        }
+        UNSAFE { value = FOREIGN::sqlite3_column_double(.stmt, index) }
+        RETURN (value)
+    }
+
+    /// Rewinds the statement to run again; the bindings are kept.
+    ///
+    /// The statement is rewound even when this fails; any SqlRow made before is stale.
+    ///
+    /// Fails:   STATUS FAILURE repeating the error of the last step() when that step failed
+    ///          (sqlite3_reset reports it again); SUCCESS on a statement never compiled.
+    MODIFY METHOD reset() RETURNS STATUS {
+        .onRow = FALSE
+        .generation = .generation + 1
+        int32 rc = 0
+        UNSAFE { rc = FOREIGN::sqlite3_reset(.stmt) }
+        RETURN (.statusOf(rc))
+    }
+
+    /// Sets every parameter back to NULL and releases the values held for them.
+    ///
+    /// Expects: the statement is compiled. On one never compiled sqlite3_clear_bindings
+    ///          dereferences NULL (this build has no SQLITE_ENABLE_API_ARMOR) and the
+    ///          process crashes.
+    /// Fails:   never on a compiled statement (sqlite3_clear_bindings always returns
+    ///          SQLITE_OK).
+    MODIFY METHOD clearBindings() RETURNS STATUS {
+        int32 rc = 0
+        UNSAFE { rc = FOREIGN::sqlite3_clear_bindings(.stmt) }
+        FOR (int64 i = 0; i < .texts.length; i++) {
+            .texts[i] := CREATE DBString()
+            .blobs[i] := CREATE ByteBuffer()
+        }
+        RETURN (.statusOf(rc))
+    }
+
+    /// Whether `index` names a parameter, 1 .. paramCount (inclusive).
+    PRIVATE METHOD inRange(int32 index) RETURNS boolean {
+        RETURN ((index >= 1) AND (index <= .paramCount))
+    }
+
+    /// Returns the SQLITE_RANGE FAILURE for parameter `index`.
+    PRIVATE METHOD outOfRange(int32 index) RETURNS STATUS {
+        RETURN (FAILURE(("parameter index $1 is out of range (1..$2)")->format(index, .paramCount), FOREIGN::SQLITE_RANGE))
+    }
+
+    /// Returns SUCCESS for SQLITE_OK, else a FAILURE with the connection's current message
+    /// and extended code.
+    ///
+    /// The message and code are the connection's, not `rc`: right for an error sqlite3 has
+    /// just recorded, wrong for a code the caller made up (the bind methods' SQLITE_TOOBIG).
+    PRIVATE METHOD statusOf(int32 rc) RETURNS STATUS {
+        IF rc == FOREIGN::SQLITE_OK THEN { RETURN (SUCCESS) }
+        String why = ""
+        int32 code = rc
+        UNSAFE {
+            why := FOREIGN::sqlite3_errmsg(FOREIGN::sqlite3_db_handle(.stmt))
+            code = FOREIGN::sqlite3_extended_errcode(FOREIGN::sqlite3_db_handle(.stmt))
+        }
+        RETURN (FAILURE(why, code))
+    }
+
+    /// Finalizes the statement, if compiled, before the bound values it may point into are
+    /// destroyed. A finalize error (the last step's, repeated) is dropped.
+    CLEANUP {
+        UNSAFE {
+            IF opaque[SQLITE3_STMT]->unwrap(.stmt) THEN {
+                SQLITE3_STMT handle := $=
+                int32 ignored := FOREIGN::sqlite3_finalize(handle)
+            }
+        }
+    }
+}

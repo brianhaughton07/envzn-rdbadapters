@@ -1,0 +1,46 @@
+// Model.ev — every class of a module's definitions/.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS Model {
+    // The classes, in the order they were added.
+    PRIVATE Array[ClassDef] classes
+
+    /// Creates an empty model.
+    INIT() { .classes := CREATE Array[ClassDef]() }
+
+    /// Adds c at the end, taking ownership of it.
+    ///
+    /// Fails:   STATUS FAILURE when c is EMPTY.
+    MODIFY METHOD add(ClassDef c) RETURNS STATUS { RETURN (.classes->append(c)) }
+
+    /// The number of classes.
+    ///
+    /// Fails:   never.
+    METHOD size() RETURNS int64 { RETURN (.classes->size()) }
+
+    /// The i-th class, in the order added, borrowed.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< size().
+    METHOD at(int64 i) RETURNS REFERENCE ClassDef {
+        REFERENCE ClassDef c =@ .classes[i]
+        RETURN (c)
+    }
+
+    /// Finds the first class named `name`, matching case.
+    ///
+    /// Returns: its index, or -1 when no class has that name.
+    /// Cost:    O(classes).
+    /// Fails:   never.
+    METHOD find(REFERENCE String name) RETURNS int64 {
+        FOR (int64 i = 0; i < .classes->size(); i++) {
+            REFERENCE ClassDef c =@ .classes[i]
+            IF c.name->equals(name) THEN { RETURN (i) }
+        }
+        RETURN (-1)
+    }
+}

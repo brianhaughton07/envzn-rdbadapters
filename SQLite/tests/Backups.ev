@@ -1,0 +1,254 @@
+// Backups.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// V2 Phase 4 — the online backup API. `source->backupTo(dest)` copies in one
+// step; `source->beginBackupTo(dest)` starts a backup that `dest` then steps
+// and finishes. The backup lives in the destination, which refuses other use
+// while it runs and finishes it before it closes. Refusals are checked by
+// message: a bare STATUS's code can't be read until gh #466.
+CLASS Backups {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        String srcFile = "/tmp/envzn_sqlite_backup_src.db"
+        String dstFile = "/tmp/envzn_sqlite_backup_dst.db"
+        SQLite::Database src := CREATE SQLite::Database(srcFile INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE_CREATE)
+        r->expectStatusSuccess("connect() the source file", src->connect())
+        r->expectBool("300 rows of 1000-byte payloads", runs(src, "DROP TABLE IF EXISTS items; CREATE TABLE items (id INTEGER PRIMARY KEY, payload BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO items SELECT i, randomblob(1000) FROM n"), TRUE)
+        String digest = "SELECT count(*) || ':' || sum(length(payload)) || ':' || sum(unicode(hex(payload))) FROM items"
+        String expected := scalar(src, digest)
+        r->expectBool("the source digest is real", expected->equals("<none>"), FALSE)
+
+        r->beginSection("V2 backup: a file copied into memory in one step")
+        SQLite::Database mem := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect() :memory:", mem->connect())
+        r->expectStatusSuccess("backupTo(mem)", src->backupTo(mem))
+        r->expectString("the copy matches row for row", scalar(mem, digest), expected)
+        r->expectBool("no backup is left open", mem->isBackingUp(), FALSE)
+        r->expectString("the copy passes integrity_check", scalar(mem, "PRAGMA integrity_check"), "ok")
+        r->expectBool("the source is still usable", runs(src, "INSERT INTO items VALUES (301, x'00')"), TRUE)
+        r->expectString("and the copy is independent of it", scalar(mem, "SELECT count(*) FROM items"), "300")
+        r->expectBool("drop row 301 again", runs(src, "DELETE FROM items WHERE id = 301"), TRUE)
+
+        r->beginSection("V2 backup: memory copied over a file, replacing it")
+        SQLite::Database disk := CREATE SQLite::Database(dstFile INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE_CREATE)
+        r->expectStatusSuccess("connect() the destination file", disk->connect())
+        r->expectBool("the file starts with other contents", runs(disk, "DROP TABLE IF EXISTS items; DROP TABLE IF EXISTS other; CREATE TABLE other (v INTEGER); INSERT INTO other VALUES (1)"), TRUE)
+        r->expectBool("the memory copy shrinks to 100 rows", runs(mem, "DELETE FROM items WHERE id > 100"), TRUE)
+        r->expectStatusSuccess("backupTo(disk)", mem->backupTo(disk))
+        r->expectString("the file holds 100 rows", scalar(disk, "SELECT count(*) FROM items"), "100")
+        r->expectString("and nothing it held before", scalar(disk, "SELECT count(*) FROM sqlite_schema WHERE name = 'other'"), "0")
+        r->expectStatusSuccess("close() the file", disk->close())
+        SQLite::Database reread := CREATE SQLite::Database(dstFile INTO SQLite::DBString, SQLite::DatabaseMode.READ_ONLY)
+        r->expectStatusSuccess("reopen it read-only", reread->connect())
+        r->expectString("the 100 rows are on disk", scalar(reread, "SELECT count(*) FROM items"), "100")
+        r->expectString("and pass integrity_check", scalar(reread, "PRAGMA integrity_check"), "ok")
+
+        r->beginSection("V2 backup: a read-only destination refuses the copy")
+        r->expectString("backupTo a read-only file", messageOf(src->backupTo(reread)), "attempt to write a readonly database")
+        r->expectBool("and leaves no backup open", reread->isBackingUp(), FALSE)
+        r->expectString("the file is unchanged", scalar(reread, "SELECT count(*) FROM items"), "100")
+        r->expectStatusSuccess("close() it", reread->close())
+
+        r->beginSection("V2 backup: stepwise, 10 pages at a time")
+        SQLite::Database steps := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", steps->connect())
+        r->expectStatusSuccess("beginBackupTo(steps)", src->beginBackupTo(steps))
+        r->expectBool("the destination is backing up", steps->isBackingUp(), TRUE)
+        r->expectInt("pageCount() is 0 before the first step", steps->backupPageCount(), 0)
+        r->expectBool("step(0) copies nothing and is not done", stepped(steps, 0), FALSE)
+        r->expectBool("step(10) is not done", stepped(steps, 10), FALSE)
+        int32 total = steps->backupPageCount()
+        r->expectBool("the source has more than 10 pages", total > 10, TRUE)
+        r->expectInt("remaining() is the pages less 10", steps->backupRemaining(), total - 10)
+        int32 calls = 1
+        boolean done = FALSE
+        WHILE (NOT done) AND (calls < 1000) DO {
+            done = stepped(steps, 10)
+            calls = calls + 1
+        }
+        r->expectBool("it finishes", done, TRUE)
+        r->expectInt("in ceil(pages / 10) steps", calls, (total + 9) / 10)
+        r->expectInt("remaining() is 0 when done", steps->backupRemaining(), 0)
+        r->expectBool("a step after done is still done", stepped(steps, 10), TRUE)
+        r->expectStatusSuccess("finishBackup()", steps->finishBackup())
+        r->expectBool("no longer backing up", steps->isBackingUp(), FALSE)
+        r->expectInt("pageCount() is 0 once finished", steps->backupPageCount(), 0)
+        r->expectString("the stepwise copy matches", scalar(steps, digest), expected)
+
+        r->beginSection("V2 backup: the destination refuses other use mid-backup")
+        SQLite::Database held := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", held->connect())
+        r->expectBool("a table in the destination", runs(held, "CREATE TABLE b (v BLOB); INSERT INTO b VALUES (x'01')"), TRUE)
+        r->expectStatusSuccess("beginBackupTo(held)", src->beginBackupTo(held))
+        r->expectBool("step(5)", stepped(held, 5), FALSE)
+        r->expectString("exec() is refused", execMessage(held, "SELECT 1"), "a backup into this database is in progress")
+        r->expectString("prepare() is refused", prepareMessage(held, "SELECT 1"), "a backup into this database is in progress")
+        r->expectString("beginTransaction() is refused", messageOf(held->beginTransaction()), "a backup into this database is in progress")
+        r->expectString("savepoint() is refused", messageOf(held->savepoint(text("s"))), "a backup into this database is in progress")
+        r->expectString("openBlob() is refused", openMessage(held), "a backup into this database is in progress")
+        r->expectString("readBlob() is refused", readMessage(held), "a backup into this database is in progress")
+        r->expectString("a second backup into it is refused", messageOf(src->beginBackupTo(held)), "a backup into this database is already in progress")
+        r->expectString("the source stays usable mid-backup", scalar(src, "SELECT count(*) FROM items"), "300")
+        r->expectStatusSuccess("finishBackup() before it is done", held->finishBackup())
+        r->expectBool("then exec() works again", runs(held, "SELECT 1"), TRUE)
+
+        r->beginSection("V2 backup: a source changed mid-backup through its own connection")
+        SQLite::Database live := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", live->connect())
+        r->expectStatusSuccess("beginBackupTo(live)", src->beginBackupTo(live))
+        r->expectBool("step(5)", stepped(live, 5), FALSE)
+        r->expectBool("the source gains a row", runs(src, "INSERT INTO items VALUES (500, randomblob(1000))"), TRUE)
+        r->expectBool("step(-1) copies the rest", stepped(live, -1), TRUE)
+        r->expectStatusSuccess("finishBackup()", live->finishBackup())
+        r->expectString("the copy has the new row", scalar(live, "SELECT count(*) FROM items WHERE id = 500"), "1")
+        r->expectString("and passes integrity_check", scalar(live, "PRAGMA integrity_check"), "ok")
+        r->expectBool("drop row 500", runs(src, "DELETE FROM items WHERE id = 500"), TRUE)
+
+        r->beginSection("V2 backup: refusals before sqlite3 is asked")
+        r->expectString("stepBackup() with no backup", stepMessage(live, 1), "no backup into this database is in progress")
+        r->expectString("finishBackup() with no backup", messageOf(live->finishBackup()), "no backup into this database is in progress")
+        r->expectInt("remaining() with no backup", live->backupRemaining(), 0)
+        r->expectStatusSuccess("beginTransaction() on the destination", live->beginTransaction())
+        r->expectString("a destination with a transaction open", messageOf(src->beginBackupTo(live)), "the destination has a transaction open")
+        r->expectStatusSuccess("rollbackTransaction()", live->rollbackTransaction())
+        SQLite::Database unopened := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectString("an unopened destination", messageOf(src->backupTo(unopened)), "the destination database is not open")
+        r->expectString("an unopened source", messageOf(unopened->backupTo(live)), "the source database is not open")
+        r->expectBool("a refusal leaves no backup open", live->isBackingUp(), FALSE)
+
+        r->beginSection("V2 backup: refusals sqlite3 makes are read soundly")
+        SQLite::Statement reading := CREATE SQLite::Statement()
+        IF live->prepare(text("SELECT id FROM items")) THEN { reading := $= }
+        r->expectBool("a read is mid-step on the destination", advance(reading), TRUE)
+        r->expectString("so sqlite3 refuses the backup", messageOf(src->backupTo(live)), "destination database is in use")
+        r->expectBool("and no backup is left open", live->isBackingUp(), FALSE)
+        r->expectStatusSuccess("the read ends", reading->reset())
+        r->expectBool("a failure leaves the destination's error code set", runs(live, "SELECT * FROM nosuch"), FALSE)
+        r->expectStatusSuccess("a backup after it is not misread as failing", src->backupTo(live))
+        r->expectString("and copies", scalar(live, digest), expected)
+
+        r->beginSection("V2 backup: either side closing mid-backup is safe")
+        SQLite::Database early := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", early->connect())
+        r->expectStatusSuccess("beginBackupTo(early)", src->beginBackupTo(early))
+        r->expectBool("step(5)", stepped(early, 5), FALSE)
+        r->expectStatusSuccess("the destination closes mid-backup", early->close())
+        r->expectBool("which finished the backup", early->isBackingUp(), FALSE)
+        r->expectBool("the source is free of it", runs(src, "INSERT INTO items VALUES (600, x'00'); DELETE FROM items WHERE id = 600"), TRUE)
+        {
+            SQLite::Database scoped := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+            r->expectStatusSuccess("a scoped destination", scoped->connect())
+            r->expectStatusSuccess("beginBackupTo(scoped)", src->beginBackupTo(scoped))
+            r->expectBool("step(5)", stepped(scoped, 5), FALSE)
+        }
+        r->expectBool("a destination dropped by CLEANUP mid-backup frees the source", runs(src, "INSERT INTO items VALUES (601, x'00'); DELETE FROM items WHERE id = 601"), TRUE)
+
+        SQLite::Database orphan := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", orphan->connect())
+        {
+            SQLite::Database gone := CREATE SQLite::Database(srcFile INTO SQLite::DBString, SQLite::DatabaseMode.READ_ONLY)
+            r->expectStatusSuccess("a second source connection", gone->connect())
+            r->expectStatusSuccess("beginBackupTo(orphan)", gone->beginBackupTo(orphan))
+            r->expectBool("step(5)", stepped(orphan, 5), FALSE)
+            r->expectStatusSuccess("the source closes mid-backup", gone->close())
+        }
+        r->expectBool("the backup still completes from the closed source", stepped(orphan, -1), TRUE)
+        r->expectStatusSuccess("finishBackup() frees it", orphan->finishBackup())
+        r->expectString("the copy matches", scalar(orphan, digest), expected)
+
+        r->expectStatusSuccess("close() the source", src->close())
+        r->expectString("backupTo from a closed source", messageOf(src->backupTo(orphan)), "the source database is not open")
+    }
+
+    METHOD stepped(MUTABLE REFERENCE SQLite::Database dest, int32 pages) RETURNS boolean {
+        boolean done = FALSE
+        IF dest->stepBackup(pages) THEN { done = $= }
+        RETURN (done)
+    }
+
+    METHOD stepMessage(MUTABLE REFERENCE SQLite::Database dest, int32 pages) RETURNS String {
+        String why = ""
+        IF dest->stepBackup(pages) THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    METHOD execMessage(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS String {
+        String why = ""
+        IF db->exec(text(sql)) THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    METHOD prepareMessage(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS String {
+        String why = ""
+        IF db->prepare(text(sql)) THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    METHOD openMessage(MUTABLE REFERENCE SQLite::Database db) RETURNS String {
+        String why = ""
+        IF db->openBlob(text("b"), text("v"), 1, FALSE) THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    METHOD readMessage(MUTABLE REFERENCE SQLite::Database db) RETURNS String {
+        String why = ""
+        IF db->readBlob(text("b"), text("v"), 1) THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    METHOD advance(MUTABLE REFERENCE SQLite::Statement stmt) RETURNS boolean {
+        boolean more = FALSE
+        IF stmt->step() THEN { more = $= }
+        RETURN (more)
+    }
+
+    /// The message a STATUS carries: "" for SUCCESS.
+    METHOD messageOf(STATUS s) RETURNS String {
+        String why = ""
+        MATCH s {
+            WHEN SUCCESS: { why = "" }
+            WHEN PARTIAL_SUCCESS(m): { why := m }
+            WHEN FAILURE(m): { why := m }
+        }
+        RETURN (why)
+    }
+
+    /// The first column of the first row of `sql` as text, "<none>" if there is none.
+    METHOD scalar(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS String {
+        String out = "<none>"
+        SQLite::Statement q := CREATE SQLite::Statement()
+        IF db->prepare(text(sql)) THEN { q := $= }
+        boolean more = FALSE
+        IF q->step() THEN { more = $= }
+        IF more THEN {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+            SQLite::DBString value := row->getText(0)
+            IF value IS VALID THEN {
+                IF value->toString() THEN { out := $= }
+            }
+        }
+        RETURN (out)
+    }
+
+    METHOD text(REFERENCE String s) RETURNS SQLite::DBString {
+        SQLite::DBString d := s INTO SQLite::DBString
+        RETURN (d)
+    }
+
+    METHOD runs(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        IF db->exec(text(sql)) THEN { ok = TRUE }
+        RETURN (ok)
+    }
+}

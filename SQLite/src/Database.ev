@@ -1,0 +1,925 @@
+// Database.ev — Database, one connection: open, run SQL, transactions, blobs, backup, pragmas.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLite
+
+// The connection, bound directly onto the sqlite3 C API (DESIGN.md §5). The
+// sqlite3* is a typed C pointer, so it persists in an `opaque` field (E3037
+// keeps a FOREIGN_TYPE out of a field; I.I.viii (c.i)/(d)). Inside UNSAFE the
+// field takes the typed handle by assignment and gives it back at each FOREIGN
+// call; `close` unwraps it, which leaves the field empty, so `isOpen` is
+// `.db->loaded()`.
+FOREIGN_TYPE BIND (sqlite3 *) SQLITE3
+FOREIGN_TYPE BIND (sqlite3_stmt *) SQLITE3_STMT
+FOREIGN_TYPE BIND (const char *) CStr
+
+FOREIGN BIND CONSTANT int32 SQLITE_OK
+FOREIGN BIND CONSTANT int32 SQLITE_ROW
+FOREIGN BIND CONSTANT int32 SQLITE_DONE
+FOREIGN BIND CONSTANT int32 SQLITE_MISUSE
+FOREIGN BIND CONSTANT int32 SQLITE_TOOBIG
+FOREIGN BIND CONSTANT int32 SQLITE_OPEN_READONLY
+FOREIGN BIND CONSTANT int32 SQLITE_OPEN_READWRITE
+FOREIGN BIND CONSTANT int32 SQLITE_OPEN_CREATE
+
+FOREIGN BIND sqlite3_open_v2(char8[] path, LOAD SQLITE3 db, int32 flags, CStr vfs) RETURNS int32
+FOREIGN BIND sqlite3_close_v2(SQLITE3 db) RETURNS int32
+FOREIGN BIND sqlite3_errmsg(SQLITE3 db) RETURNS String
+FOREIGN BIND sqlite3_extended_errcode(SQLITE3 db) RETURNS int32
+FOREIGN BIND sqlite3_changes(SQLITE3 db) RETURNS int32
+FOREIGN BIND sqlite3_get_autocommit(SQLITE3 db) RETURNS int32
+FOREIGN BIND sqlite3_last_insert_rowid(SQLITE3 db) RETURNS int64
+// Text crosses as a DBString's NUL-terminated UTF-8 `char8[]` (sqlite3's own
+// encoding), which this module owns, so `tail` points into storage that outlives
+// the call and the statements of one string are walked in Envzn. `strlen(tail)` is what is
+// left; the bytes consumed are the buffer's length minus that.
+FOREIGN BIND sqlite3_prepare_v2(SQLITE3 db, char8[] sql, int32 nbyte, LOAD SQLITE3_STMT stmt, LOAD CStr tail) RETURNS int32
+FOREIGN BIND sqlite3_sql(SQLITE3_STMT stmt) RETURNS String
+FOREIGN BIND strlen(CStr s) RETURNS C.size_t
+FOREIGN BIND sqlite3_step(SQLITE3_STMT stmt) RETURNS int32
+FOREIGN BIND sqlite3_finalize(SQLITE3_STMT stmt) RETURNS int32
+
+// Incremental blob I/O: one blob, found by table, column and rowid, read into a
+// caller-sized buffer without a SELECT. blob_read has no `count` return, so it
+// fills its bound `n` (I.N (h.iii)); its int32 is sqlite3's result code.
+FOREIGN_TYPE BIND (sqlite3_blob *) SQLITE3_BLOB
+FOREIGN BIND CONSTANT int32 SQLITE_RANGE
+FOREIGN BIND sqlite3_blob_open(SQLITE3 db, char8[] schema, char8[] table, char8[] column, int64 rowid, int32 flags, LOAD SQLITE3_BLOB blob) RETURNS int32
+FOREIGN BIND sqlite3_blob_bytes(SQLITE3_BLOB blob) RETURNS int32
+FOREIGN BIND sqlite3_blob_read(SQLITE3_BLOB blob, LOAD binary[] buf, int32 n, int32 offset) RETURNS int32
+FOREIGN BIND sqlite3_blob_close(SQLITE3_BLOB blob) RETURNS int32
+
+// Online backup (V2). backup_init returns NULL on failure; see the backup
+// section below for how that is detected without a NULL test.
+FOREIGN_TYPE BIND (sqlite3_backup *) SQLITE3_BACKUP
+FOREIGN BIND sqlite3_backup_init(SQLITE3 dest, char8[] destName, SQLITE3 src, char8[] srcName) RETURNS SQLITE3_BACKUP
+FOREIGN BIND sqlite3_backup_step(SQLITE3_BACKUP b, int32 pages) RETURNS int32
+FOREIGN BIND sqlite3_backup_remaining(SQLITE3_BACKUP b) RETURNS int32
+FOREIGN BIND sqlite3_backup_pagecount(SQLITE3_BACKUP b) RETURNS int32
+FOREIGN BIND sqlite3_backup_finish(SQLITE3_BACKUP b) RETURNS int32
+FOREIGN BIND sqlite3_errcode(SQLITE3 db) RETURNS int32
+FOREIGN BIND sqlite3_errstr(int32 rc) RETURNS String
+FOREIGN BIND sqlite3_busy_timeout(SQLITE3 db, int32 ms) RETURNS int32
+
+/// A connection to one SQLite database (DESIGN.md §3.2). `CREATE` stores the path
+/// and mode and never fails; `connect()` does the open and returns `STATUS`.
+CLASS Database {
+    // The file to open, as given; ignored for IN_MEMORY.
+    DBString path
+    // How connect() opens the file.
+    DatabaseMode mode
+    // The sqlite3*, empty until connect() succeeds and after close().
+    PRIVATE opaque db
+    // The sqlite3_backup*, owned here: see "online backup" below.
+    PRIVATE opaque backup     // a backup INTO this database, while one is in progress
+
+    /// Creates an unconnected Database for `dbPath`, opened as `dbMode` by connect().
+    ///
+    /// Nothing is opened or checked here, so creating one never fails.
+    INIT(REFERENCE DBString dbPath, DatabaseMode dbMode) {
+        .path := DUPLICATE dbPath
+        .mode = dbMode
+    }
+
+    /// Opens the database, then turns foreign-key enforcement on.
+    ///
+    /// sqlite3 leaves foreign keys off on every new connection, so a REFERENCES clause would
+    /// otherwise be accepted and never checked. A closed Database may connect again.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when already connected; sqlite3's message and
+    ///          extended code when the open fails (SQLITE_CANTOPEN for a missing file under
+    ///          READ_ONLY or READ_WRITE, or a directory that does not exist); the failure
+    ///          of switching foreign keys on, after which the connection is closed again.
+    MODIFY METHOD connect() RETURNS STATUS {
+        IF .db->loaded() THEN {
+            RETURN (FAILURE("database is already connected", FOREIGN::SQLITE_MISUSE))
+        }
+        DBString target := DUPLICATE .path
+        int32 flags = FOREIGN::SQLITE_OPEN_READWRITE BOR FOREIGN::SQLITE_OPEN_CREATE
+        DatabaseMode m = .mode
+        MATCH m {
+            WHEN READ_ONLY:         { flags = FOREIGN::SQLITE_OPEN_READONLY }
+            WHEN READ_WRITE:        { flags = FOREIGN::SQLITE_OPEN_READWRITE }
+            WHEN READ_WRITE_CREATE: { }
+            WHEN IN_MEMORY:         { target := ":memory:" INTO DBString }
+        }
+        STATUS result = SUCCESS
+        UNSAFE {
+            CStr vfs
+            SQLITE3 handle
+            int32 rc := FOREIGN::sqlite3_open_v2(target->data(), handle, flags, vfs)
+            IF rc == FOREIGN::SQLITE_OK THEN {
+                .db = handle
+            }
+            ELSE {
+                // sqlite3 hands back a handle even on failure (NULL only on OOM, where
+                // errmsg reads "out of memory" and close_v2 is a no-op): read its
+                // message, then release it.
+                String why := FOREIGN::sqlite3_errmsg(handle)
+                int32 code := FOREIGN::sqlite3_extended_errcode(handle)
+                int32 ignored := FOREIGN::sqlite3_close_v2(handle)
+                result = FAILURE(why, code)
+            }
+        }
+        IF result IS FAILURE THEN { RETURN (result) }
+        // sqlite3 leaves foreign keys off on every new connection, so a
+        // REFERENCES clause would be accepted and never checked.
+        STATUS keys = .setForeignKeys(TRUE)
+        IF keys IS FAILURE THEN {
+            // The switch's failure is the one to report; the close's is dropped.
+            STATUS closed = .close()
+            IF closed IS FAILURE THEN { RETURN (keys) }
+            RETURN (keys)
+        }
+        RETURN (result)
+    }
+
+    /// Runs SQL that returns no rows — one statement or several separated by `;`.
+    ///
+    /// Each statement is prepared, stepped to the end (any rows dropped) and finalized in
+    /// turn; whitespace or a comment between them is skipped. Stops at the first failure,
+    /// leaving the statements before it run.
+    ///
+    /// Returns: sqlite3_changes() after the last statement: the rows it changed when it is an
+    ///          INSERT, UPDATE or DELETE; for any other kind, the count left by the
+    ///          connection's last one.
+    /// Cost:    one copy of the remaining text per statement, O(k·n) for k statements.
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when not connected or while a backup into this
+    ///          database is in progress; (SQLITE_TOOBIG) when the text is longer than
+    ///          int32 bytes; sqlite3's message and extended code for the statement that
+    ///          failed to prepare or run.
+    METHOD exec(REFERENCE DBString sql) RETURNS (int32 rowsAffected | STATUS status) {
+        IF NOT .db->loaded() THEN {
+            status = FAILURE("database is not connected", FOREIGN::SQLITE_MISUSE)
+            RETURN (status)
+        }
+        IF .backup->loaded() THEN {
+            status = FAILURE("a backup into this database is in progress", FOREIGN::SQLITE_MISUSE)
+            RETURN (status)
+        }
+        REFERENCE char8[] units =@ sql->data()
+        int64 n = sql->length()
+        int64 offset = 0
+        int32 rc = FOREIGN::SQLITE_OK
+        String why = ""
+        rowsAffected = 0
+        WHILE (offset < n) AND (rc == FOREIGN::SQLITE_OK) DO {
+            // The rest of the text, NUL-terminated so strlen can measure the tail.
+            char8[] rest = CREATE(n - offset + 1)
+            FOR (int64 i = offset; i < n; i++) {
+                rest[rest.length] = units[i]
+            }
+            rest[rest.length] = 0x00 INTO char8
+            int64 restLen = n - offset
+            int32 nbyte = 0
+            IF restLen AS int32 THEN { nbyte = $= }
+            ELSE {
+                status = FAILURE("SQL text is longer than sqlite3 accepts", FOREIGN::SQLITE_TOOBIG)
+                RETURN (status)
+            }
+            int64 left = 0
+            UNSAFE {
+                SQLITE3_STMT stmt
+                CStr tail
+                rc = FOREIGN::sqlite3_prepare_v2(.db, rest, nbyte, stmt, tail)
+                IF rc == FOREIGN::SQLITE_OK THEN {
+                    // strlen returns C.size_t, received as uint64 (I.D.x); the tail lies
+                    // inside the int32-sized buffer just prepared, so it always fits.
+                    IF FOREIGN::strlen(tail) AS int64 THEN { left = $= } ELSE { UNREACHABLE! => "a SQL tail within an int32 buffer fits int64" }
+                    // Only whitespace or a comment was left: prepare yields no statement.
+                    String text := FOREIGN::sqlite3_sql(stmt)
+                    IF NOT text->isEmpty() THEN {
+                        rc = FOREIGN::sqlite3_step(stmt)
+                        WHILE rc == FOREIGN::SQLITE_ROW DO {
+                            rc = FOREIGN::sqlite3_step(stmt)
+                        }
+                        IF rc == FOREIGN::SQLITE_DONE THEN { rc = FOREIGN::SQLITE_OK }
+                        IF rc == FOREIGN::SQLITE_OK THEN {
+                            rowsAffected = FOREIGN::sqlite3_changes(.db)
+                        }
+                    }
+                    int32 ignored := FOREIGN::sqlite3_finalize(stmt)
+                }
+                IF rc != FOREIGN::SQLITE_OK THEN {
+                    why := FOREIGN::sqlite3_errmsg(.db)
+                    rc = FOREIGN::sqlite3_extended_errcode(.db)
+                }
+            }
+            int64 consumed = restLen - left
+            IF consumed <= 0 THEN { offset = n }
+            ELSE { offset = offset + consumed }
+        }
+        IF rc != FOREIGN::SQLITE_OK THEN {
+            status = FAILURE(why, rc)
+            RETURN (status)
+        }
+        RETURN (rowsAffected)
+    }
+
+    /// Compiles one SQL statement (the first, if the text holds several) for binding and
+    /// repeated execution.
+    ///
+    /// The Statement does not hold this Database; a connection closed under it stays alive
+    /// inside sqlite3 until the Statement is finalized.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when not connected, while a backup into this
+    ///          database is in progress, or for text that holds no statement;
+    ///          (SQLITE_TOOBIG) for text longer than int32 bytes; sqlite3's message and
+    ///          extended code for malformed SQL.
+    METHOD prepare(REFERENCE DBString sql) RETURNS (Statement stmt | STATUS status) {
+        IF NOT .db->loaded() THEN {
+            status = FAILURE("database is not connected", FOREIGN::SQLITE_MISUSE)
+            RETURN (status)
+        }
+        IF .backup->loaded() THEN {
+            status = FAILURE("a backup into this database is in progress", FOREIGN::SQLITE_MISUSE)
+            RETURN (status)
+        }
+        stmt := CREATE Statement()
+        STATUS compiled = stmt->compile(.db, sql)
+        IF compiled IS FAILURE THEN {
+            status = compiled
+            RETURN (status)
+        }
+        RETURN (stmt)
+    }
+
+    // ── transactions (DESIGN.md §3.5) ──────────────────────────────────────
+    // sqlite3 itself says whether a transaction is open (it is out of autocommit
+    // mode), so nothing here can drift from the connection. Nesting is
+    // savepoints, below. Closing with a transaction open rolls it back (sqlite3
+    // does that in close_v2), which is CLEANUP's auto-rollback.
+
+    /// Whether a transaction is open on this connection (sqlite3 is out of autocommit mode).
+    ///
+    /// Returns: FALSE when not connected.
+    /// Fails:   never.
+    METHOD inTransaction() RETURNS boolean {
+        boolean open = FALSE
+        IF .db->loaded() THEN {
+            UNSAFE { open = FOREIGN::sqlite3_get_autocommit(.db) == 0 }
+        }
+        RETURN (open)
+    }
+
+    /// Opens a transaction: BEGIN DEFERRED.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when a transaction is already open (nest with
+    ///          savepoint()), when not connected, or while a backup into this database is
+    ///          in progress; sqlite3's message and code if BEGIN fails.
+    MODIFY METHOD beginTransaction() RETURNS STATUS {
+        IF inTransaction() THEN {
+            RETURN (FAILURE("a transaction is already open; nest with savepoint()", FOREIGN::SQLITE_MISUSE))
+        }
+        RETURN (.runTransactionStep("BEGIN DEFERRED" INTO DBString))
+    }
+
+    /// Commits the open transaction: COMMIT.
+    ///
+    /// On a failed COMMIT (SQLITE_BUSY) the transaction stays open, to retry or roll back.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when no transaction is open (or not connected)
+    ///          or while a backup into this database is in progress; sqlite3's message and
+    ///          extended code when COMMIT fails.
+    MODIFY METHOD commitTransaction() RETURNS STATUS {
+        IF NOT inTransaction() THEN {
+            RETURN (FAILURE("no transaction is open", FOREIGN::SQLITE_MISUSE))
+        }
+        RETURN (.runTransactionStep("COMMIT" INTO DBString))
+    }
+
+    /// Rolls back the open transaction: ROLLBACK.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when no transaction is open (or not connected)
+    ///          or while a backup into this database is in progress; sqlite3's message and
+    ///          extended code when ROLLBACK fails.
+    MODIFY METHOD rollbackTransaction() RETURNS STATUS {
+        IF NOT inTransaction() THEN {
+            RETURN (FAILURE("no transaction is open", FOREIGN::SQLITE_MISUSE))
+        }
+        RETURN (.runTransactionStep("ROLLBACK" INTO DBString))
+    }
+
+    /// Opens savepoint `name`: SAVEPOINT `name`.
+    ///
+    /// Outside a transaction this opens one, which the release of the outermost savepoint
+    /// commits. Names are compared without regard to case, and a repeated name refers to the
+    /// newest. `name` is quoted, so any text is a safe name.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when not connected, while a backup into this
+    ///          database is in progress, or when `name` is empty or holds a NUL; sqlite3's
+    ///          message and code if SAVEPOINT fails.
+    MODIFY METHOD savepoint(REFERENCE DBString name) RETURNS STATUS {
+        RETURN (.savepointStep("SAVEPOINT ", name))
+    }
+
+    /// Releases savepoint `name`: RELEASE `name`.
+    ///
+    /// Keeps its changes and ends it and every savepoint opened after it. Releasing the
+    /// outermost savepoint of a transaction that a savepoint opened commits it.
+    ///
+    /// Fails:   STATUS FAILURE (code 1, SQLITE_ERROR) when there is no such savepoint;
+    ///          (SQLITE_MISUSE) when not connected, while a backup into this database is in
+    ///          progress, or when `name` is empty or holds a NUL.
+    MODIFY METHOD releaseSavepoint(REFERENCE DBString name) RETURNS STATUS {
+        RETURN (.savepointStep("RELEASE SAVEPOINT ", name))
+    }
+
+    /// Rolls back to savepoint `name`: ROLLBACK TO `name`.
+    ///
+    /// Undoes every change since it, ends the savepoints opened after it, and keeps `name`
+    /// itself and the transaction open.
+    ///
+    /// Fails:   STATUS FAILURE (code 1, SQLITE_ERROR) when there is no such savepoint;
+    ///          (SQLITE_MISUSE) when not connected, while a backup into this database is in
+    ///          progress, or when `name` is empty or holds a NUL.
+    MODIFY METHOD rollbackToSavepoint(REFERENCE DBString name) RETURNS STATUS {
+        RETURN (.savepointStep("ROLLBACK TO SAVEPOINT ", name))
+    }
+
+    /// Runs `verb` and then `name` as a quoted identifier, each `"` doubled, so no name can
+    /// end the identifier.
+    ///
+    /// An empty name or one holding a NUL (which would end the SQL text at the C boundary)
+    /// is refused before sqlite3, as SQLITE_MISUSE.
+    PRIVATE METHOD savepointStep(REFERENCE String verb, REFERENCE DBString name) RETURNS STATUS {
+        REFERENCE char8[] units =@ name->data()
+        int64 n = name->length()
+        IF n == 0 THEN {
+            RETURN (FAILURE("a savepoint needs a name", FOREIGN::SQLITE_MISUSE))
+        }
+        char8 quote = 0x22 INTO char8
+        char8 nul = 0x00 INTO char8
+        DBString head := verb INTO DBString
+        REFERENCE char8[] lead =@ head->data()
+        char8[] sql = CREATE(head->length() + 2 * n + 2)
+        FOR (int64 i = 0; i < head->length(); i++) {
+            sql[sql.length] = lead[i]
+        }
+        sql[sql.length] = quote
+        FOR (int64 i = 0; i < n; i++) {
+            IF units[i] == nul THEN {
+                RETURN (FAILURE("a savepoint name cannot hold a NUL", FOREIGN::SQLITE_MISUSE))
+            }
+            IF units[i] == quote THEN { sql[sql.length] = quote }
+            sql[sql.length] = units[i]
+        }
+        sql[sql.length] = quote
+        DBString statement := CREATE(sql)
+        RETURN (.runTransactionStep(statement))
+    }
+
+    /// Runs `sql` through exec(), keeping only its STATUS.
+    PRIVATE METHOD runTransactionStep(REFERENCE DBString sql) RETURNS STATUS {
+        STATUS result = SUCCESS
+        IF exec(sql) THEN { }
+        ELSE { result = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (result)
+    }
+
+    /// Returns the rowid of the most recent successful INSERT on this connection.
+    ///
+    /// Returns: 0 if there has been none, or when not connected.
+    /// Fails:   never.
+    METHOD lastInsertRowid() RETURNS int64 {
+        int64 id = 0
+        IF .db->loaded() THEN {
+            UNSAFE { id = FOREIGN::sqlite3_last_insert_rowid(.db) }
+        }
+        RETURN (id)
+    }
+
+    /// Returns the rows changed by the most recent INSERT, UPDATE or DELETE on this connection.
+    ///
+    /// Returns: 0 if there has been none, or when not connected.
+    /// Fails:   never.
+    METHOD changes() RETURNS int32 {
+        int32 n = 0
+        IF .db->loaded() THEN {
+            UNSAFE { n = FOREIGN::sqlite3_changes(.db) }
+        }
+        RETURN (n)
+    }
+
+    /// Returns the whole blob in `column` of row `rowid` of `table`, read through sqlite3's
+    /// incremental blob I/O, with no SELECT.
+    ///
+    /// Cost:    O(n) in the blob's bytes.
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when the database is not open or while a
+    ///          backup into it is in progress; sqlite3's message and extended code when the
+    ///          table, column or row does not exist or the value is not a blob or text.
+    METHOD readBlob(REFERENCE DBString table, REFERENCE DBString column, int64 rowid) RETURNS (binary[] bytes | STATUS status) {
+        IF .blobRange(table, column, rowid, 0, 0, TRUE) THEN {
+            bytes := $=
+            RETURN (bytes)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Returns `length` bytes of that blob starting at `offset`.
+    ///
+    /// Nothing is read past the blob's end.
+    ///
+    /// Cost:    O(length).
+    /// Fails:   STATUS FAILURE (SQLITE_RANGE) for a range that leaves the blob or a negative
+    ///          `offset` or `length`; otherwise as readBlob(table, column, rowid).
+    ///          PANIC MathError when the range leaves the blob and `offset + length`
+    ///          overflows int32 — the sum is formed for the FAILURE's message.
+    METHOD readBlob(REFERENCE DBString table, REFERENCE DBString column, int64 rowid, int32 offset, int32 length) RETURNS (binary[] bytes | STATUS status) {
+        IF .blobRange(table, column, rowid, offset, length, FALSE) THEN {
+            bytes := $=
+            RETURN (bytes)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Opens the blob in `column` of row `rowid` of `table` for incremental I/O
+    /// (`Blob->read` / `write`), read-only unless `writable`.
+    ///
+    /// The Blob does not hold this Database; a connection closed under it stays alive inside
+    /// sqlite3 until the Blob closes.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when the database is not open or while a
+    ///          backup into it is in progress; sqlite3's message and extended code when the
+    ///          table, column or row does not exist, the value is not a blob or text, or a
+    ///          writable blob is asked of a read-only database or an indexed column.
+    METHOD openBlob(REFERENCE DBString table, REFERENCE DBString column, int64 rowid, boolean writable) RETURNS (Blob blob | STATUS status) {
+        IF NOT .db->loaded() THEN {
+            status = FAILURE("the database is not open", FOREIGN::SQLITE_MISUSE)
+            RETURN (status)
+        }
+        IF .backup->loaded() THEN {
+            status = FAILURE("a backup into this database is in progress", FOREIGN::SQLITE_MISUSE)
+            RETURN (status)
+        }
+        blob := CREATE Blob()
+        STATUS opened = blob->open(.db, table, column, rowid, writable)
+        IF opened IS FAILURE THEN {
+            status = opened
+            RETURN (status)
+        }
+        RETURN (blob)
+    }
+
+    /// Whether the connection is open: TRUE from a successful connect() until close().
+    ///
+    /// Fails:   never.
+    METHOD isOpen() RETURNS boolean {
+        RETURN (.db->loaded())
+    }
+
+    /// Reads `length` bytes from `offset` of one blob; `toEnd` reads from `offset` to the
+    /// blob's end, whatever `length` says.
+    ///
+    /// The blob is opened read-only and closed on every path; the close's result is dropped.
+    /// Its FAILUREs are readBlob's: SQLITE_MISUSE, SQLITE_RANGE, or sqlite3's message and
+    /// extended code. The range message forms `offset + n`, which PANICs MathError if it
+    /// overflows int32.
+    PRIVATE METHOD blobRange(REFERENCE DBString table, REFERENCE DBString column, int64 rowid,
+                             int32 offset, int32 length, boolean toEnd) RETURNS (binary[] bytes | STATUS status) {
+        IF NOT .db->loaded() THEN {
+            status = FAILURE("the database is not open", FOREIGN::SQLITE_MISUSE)
+            RETURN (status)
+        }
+        IF .backup->loaded() THEN {
+            status = FAILURE("a backup into this database is in progress", FOREIGN::SQLITE_MISUSE)
+            RETURN (status)
+        }
+        DBString schema := "main" INTO DBString
+        int32 rc = FOREIGN::SQLITE_OK
+        String why = ""
+        binary[] read := EMPTY
+        UNSAFE {
+            SQLITE3_BLOB blob
+            rc = FOREIGN::sqlite3_blob_open(.db, schema->data(), table->data(), column->data(), rowid, 0, blob)
+            IF rc == FOREIGN::SQLITE_OK THEN {
+                int32 size = FOREIGN::sqlite3_blob_bytes(blob)
+                int32 n = length
+                IF toEnd THEN { n = size - offset }
+                IF (offset < 0) OR (n < 0) OR (offset > size - n) THEN {
+                    rc = FOREIGN::SQLITE_RANGE
+                    why := ("bytes $1 to $2 are outside a blob of $3 bytes")->format(offset, offset + n, size)
+                }
+                ELSE {
+                    read := CREATE(n)
+                    IF n > 0 THEN { rc = FOREIGN::sqlite3_blob_read(blob, read, n, offset) }
+                    IF rc != FOREIGN::SQLITE_OK THEN {
+                        why := FOREIGN::sqlite3_errmsg(.db)
+                        rc = FOREIGN::sqlite3_extended_errcode(.db)
+                    }
+                }
+                int32 closed = FOREIGN::sqlite3_blob_close(blob)
+            }
+            ELSE {
+                why := FOREIGN::sqlite3_errmsg(.db)
+                rc = FOREIGN::sqlite3_extended_errcode(.db)
+            }
+        }
+        IF rc != FOREIGN::SQLITE_OK THEN {
+            status = FAILURE(why, rc)
+            RETURN (status)
+        }
+        bytes := read
+        RETURN (bytes)
+    }
+
+    // ── online backup (V2) ─────────────────────────────────────────────────
+    // A backup's handle lives in the DESTINATION Database. sqlite3_close_v2
+    // keeps a source with an unfinished backup alive (a "zombie") until the
+    // backup finishes, but frees a destination outright, so a handle held
+    // anywhere else could outlive the connection it writes to. close() and
+    // CLEANUP finish an open backup first, and while one is in progress the
+    // destination refuses exec, prepare and blob I/O (sqlite3 says a
+    // destination used mid-backup may malfunction).
+    //
+    // backup_init returns NULL on failure, and a typed foreign pointer has no
+    // NULL test, so failure is read from the destination's errcode instead.
+    // That code is stale after an earlier failure, so a no-op prepare clears
+    // it first; the documented causes (no connection, a transaction open on
+    // the destination, a backup already running) are refused before sqlite3.
+
+    /// Copies this whole database into `dest`, replacing its contents, in one step.
+    ///
+    /// `dest` may be a file or `:memory:`; this database stays usable throughout. The
+    /// backup is finished, and freed, whether the copy succeeds or not.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when either database is not open or `dest` has
+    ///          a transaction or a backup open; sqlite3's code when they are the same
+    ///          connection (SQLITE_ERROR) or sqlite3 refuses a page (SQLITE_READONLY for a
+    ///          read-only `dest`, SQLITE_BUSY when it is locked).
+    METHOD backupTo(MUTABLE REFERENCE Database dest) RETURNS STATUS {
+        STATUS begun = .beginBackupTo(dest)
+        IF begun IS FAILURE THEN { RETURN (begun) }
+        STATUS result = SUCCESS
+        IF dest->stepBackup(-1) THEN { }
+        ELSE { result = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        STATUS finished = dest->finishBackup()
+        IF result IS FAILURE THEN { RETURN (result) }
+        RETURN (finished)
+    }
+
+    /// Starts an incremental backup of this database into `dest`, which then runs it.
+    ///
+    /// Run it with `dest->stepBackup(pages)` until it is done, then `dest->finishBackup()`.
+    ///
+    /// Fails:   STATUS FAILURE for the same reasons as `backupTo` refuses to begin:
+    ///          (SQLITE_MISUSE) when either database is not open, or `dest` has a
+    ///          transaction or a backup open; sqlite3's primary code and message when
+    ///          sqlite3_backup_init refuses (SQLITE_ERROR for the same connection).
+    METHOD beginBackupTo(MUTABLE REFERENCE Database dest) RETURNS STATUS {
+        IF NOT .db->loaded() THEN {
+            RETURN (FAILURE("the source database is not open", FOREIGN::SQLITE_MISUSE))
+        }
+        RETURN (dest->openBackup(.db))
+    }
+
+    /// Starts a backup into this database from the `source` handle lent by the source
+    /// Database; this destination owns the backup.
+    ///
+    /// A no-op prepare first clears the connection's error code, since backup_init's failure
+    /// is read from it (a typed foreign pointer has no NULL test).
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when this database is not open, a backup into
+    ///          it is in progress, or it has a transaction open; sqlite3's primary code and
+    ///          message when sqlite3_backup_init refuses.
+    INTERNAL MODIFY METHOD openBackup(REFERENCE opaque source) RETURNS STATUS {
+        IF NOT .db->loaded() THEN {
+            RETURN (FAILURE("the destination database is not open", FOREIGN::SQLITE_MISUSE))
+        }
+        IF .backup->loaded() THEN {
+            RETURN (FAILURE("a backup into this database is already in progress", FOREIGN::SQLITE_MISUSE))
+        }
+        IF .inTransaction() THEN {
+            RETURN (FAILURE("the destination has a transaction open", FOREIGN::SQLITE_MISUSE))
+        }
+        DBString main := "main" INTO DBString
+        DBString noop := "SELECT 1" INTO DBString
+        int32 rc = FOREIGN::SQLITE_OK
+        String why = ""
+        UNSAFE {
+            SQLITE3_STMT probe
+            CStr tail
+            rc = FOREIGN::sqlite3_prepare_v2(.db, noop->data(), 8, probe, tail)
+            int32 finalized := FOREIGN::sqlite3_finalize(probe)
+            IF rc == FOREIGN::SQLITE_OK THEN {
+                SQLITE3_BACKUP handle := FOREIGN::sqlite3_backup_init(.db, main->data(), source, main->data())
+                rc = FOREIGN::sqlite3_errcode(.db)
+                IF rc == FOREIGN::SQLITE_OK THEN { .backup = handle }
+            }
+            IF rc != FOREIGN::SQLITE_OK THEN { why := FOREIGN::sqlite3_errmsg(.db) }
+        }
+        IF rc != FOREIGN::SQLITE_OK THEN { RETURN (FAILURE(why, rc)) }
+        RETURN (SUCCESS)
+    }
+
+    /// Whether a backup into this database is in progress.
+    ///
+    /// Fails:   never.
+    METHOD isBackingUp() RETURNS boolean {
+        RETURN (.backup->loaded())
+    }
+
+    /// Copies up to `pages` more pages of the backup into this database (all that remain
+    /// when `pages` is negative).
+    ///
+    /// Returns: TRUE once every page is copied, FALSE while pages remain.
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when no backup is in progress; sqlite3's code,
+    ///          with its generic message, when a step fails. BUSY or LOCKED (5, 6) can be
+    ///          retried; any other FAILURE is final, and `finishBackup()` then reports it.
+    MODIFY METHOD stepBackup(int32 pages) RETURNS (boolean done | STATUS status) {
+        IF NOT .backup->loaded() THEN {
+            status = FAILURE("no backup into this database is in progress", FOREIGN::SQLITE_MISUSE)
+            RETURN (status)
+        }
+        int32 rc = 0
+        String why = ""
+        UNSAFE {
+            rc = FOREIGN::sqlite3_backup_step(.backup, pages)
+            IF (rc != FOREIGN::SQLITE_OK) AND (rc != FOREIGN::SQLITE_DONE) THEN { why := FOREIGN::sqlite3_errstr(rc) }
+        }
+        IF rc == FOREIGN::SQLITE_DONE THEN {
+            done = TRUE
+            RETURN (done)
+        }
+        IF rc == FOREIGN::SQLITE_OK THEN {
+            done = FALSE
+            RETURN (done)
+        }
+        status = FAILURE(why, rc)
+        RETURN (status)
+    }
+
+    /// Returns the pages still to copy, as of the last `stepBackup`.
+    ///
+    /// Returns: 0 before the first step, or with no backup in progress.
+    /// Fails:   never.
+    METHOD backupRemaining() RETURNS int32 {
+        int32 n = 0
+        IF .backup->loaded() THEN {
+            UNSAFE { n = FOREIGN::sqlite3_backup_remaining(.backup) }
+        }
+        RETURN (n)
+    }
+
+    /// Returns the source's size in pages, as of the last `stepBackup`.
+    ///
+    /// Returns: 0 before the first step, or with no backup in progress.
+    /// Fails:   never.
+    METHOD backupPageCount() RETURNS int32 {
+        int32 n = 0
+        IF .backup->loaded() THEN {
+            UNSAFE { n = FOREIGN::sqlite3_backup_pagecount(.backup) }
+        }
+        RETURN (n)
+    }
+
+    /// Ends the backup, done or not, and frees it; pages already copied stay copied.
+    ///
+    /// Finishing twice reports SQLITE_MISUSE the second time.
+    ///
+    /// Fails:   STATUS FAILURE with sqlite3's code and generic message for a step that failed
+    ///          for good; (SQLITE_MISUSE) when no backup is in progress.
+    MODIFY METHOD finishBackup() RETURNS STATUS {
+        int32 rc = FOREIGN::SQLITE_MISUSE
+        String why = "no backup into this database is in progress"
+        UNSAFE {
+            IF opaque[SQLITE3_BACKUP]->unwrap(.backup) THEN {
+                SQLITE3_BACKUP handle := $=
+                rc = FOREIGN::sqlite3_backup_finish(handle)
+                IF rc != FOREIGN::SQLITE_OK THEN { why := FOREIGN::sqlite3_errstr(rc) }
+            }
+        }
+        IF rc != FOREIGN::SQLITE_OK THEN { RETURN (FAILURE(why, rc)) }
+        RETURN (SUCCESS)
+    }
+
+    // ── several tasks, one file (V2) ───────────────────────────────────────
+    // A Database is move-only, so it cannot be sent between tasks: the pattern
+    // is one connection per task, each with a busy timeout, over a WAL file.
+    // sqlite3 is built serialized (SQLITE_THREADSAFE=1), so the C side is safe.
+    // A task that still sees BUSY should test the primary code,
+    // `($ERR_CODE BAND 0xFF) == 5`: it also arrives as 261 (BUSY_RECOVERY)
+    // and 517 (BUSY_SNAPSHOT).
+
+    /// Waits up to `ms` milliseconds for another connection's lock before a statement gives
+    /// up with SQLITE_BUSY; 0 turns waiting off (the default).
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) for a negative `ms` or an unopened database.
+    METHOD setBusyTimeout(int32 ms) RETURNS STATUS {
+        IF NOT .db->loaded() THEN {
+            RETURN (FAILURE("database is not connected", FOREIGN::SQLITE_MISUSE))
+        }
+        IF ms < 0 THEN {
+            RETURN (FAILURE(("a busy timeout cannot be $1 ms")->format(ms), FOREIGN::SQLITE_MISUSE))
+        }
+        int32 rc = 0
+        UNSAFE { rc = FOREIGN::sqlite3_busy_timeout(.db, ms) }
+        IF rc != FOREIGN::SQLITE_OK THEN {
+            String why = ""
+            UNSAFE { why := FOREIGN::sqlite3_errstr(rc) }
+            RETURN (FAILURE(why, rc))
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Returns the busy timeout in milliseconds, 0 when waiting is off.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when not connected, while a backup into this
+    ///          database is in progress, or when the pragma yields no value; sqlite3's
+    ///          message and code if PRAGMA busy_timeout fails.
+    METHOD busyTimeout() RETURNS (int32 ms | STATUS status) {
+        Statement q := CREATE Statement()
+        IF .prepare("PRAGMA busy_timeout" INTO DBString) THEN { q := $= }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
+        boolean more = FALSE
+        IF q->step() THEN { more = $= }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
+        int64 value = -1
+        IF more THEN {
+            SqlRow row := CREATE SqlRow(q)
+            IF row->getInt64(0) THEN { value = $= }
+        }
+        IF value AS int32 THEN {
+            ms = $=
+            IF ms >= 0 THEN { RETURN (ms) }
+        }
+        status = FAILURE("the pragma returned no value", FOREIGN::SQLITE_MISUSE)
+        RETURN (status)
+    }
+
+    /// Returns the journal mode now in force.
+    ///
+    /// Returns: DELETE for a mode name it does not know (sqlite3's default).
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when not connected, while a backup into this
+    ///          database is in progress, or when the pragma yields no value; sqlite3's
+    ///          message and code if PRAGMA journal_mode fails.
+    METHOD journalMode() RETURNS (JournalMode mode | STATUS status) {
+        IF .pragma("PRAGMA journal_mode" INTO DBString) THEN {
+            DBString value := $=
+            mode = .journalModeNamed(value)
+            RETURN (mode)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Asks for journal mode `wanted`, and yields the mode sqlite3 then reports.
+    ///
+    /// That can differ from `wanted`: an in-memory database stays MEMORY when asked for WAL.
+    ///
+    /// Fails:   STATUS FAILURE inside a transaction, which cannot change into or out of WAL
+    ///          (sqlite3's message and code); (SQLITE_MISUSE) when not connected, while a
+    ///          backup into this database is in progress, or when the pragma yields no
+    ///          value.
+    METHOD setJournalMode(JournalMode wanted) RETURNS (JournalMode mode | STATUS status) {
+        String name = "delete"
+        MATCH wanted {
+            WHEN DELETE: { name = "delete" }
+            WHEN TRUNCATE: { name = "truncate" }
+            WHEN PERSIST: { name = "persist" }
+            WHEN MEMORY: { name = "memory" }
+            WHEN WAL: { name = "wal" }
+            WHEN OFF: { name = "off" }
+        }
+        IF .pragma(("PRAGMA journal_mode = $1")->format(name) INTO DBString) THEN {
+            DBString value := $=
+            mode = .journalModeNamed(value)
+            RETURN (mode)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    // ── foreign keys (V2) ──────────────────────────────────────────────────
+    // `connect` turns enforcement on. sqlite3 keeps the switch per connection
+    // and off by default, and silently ignores a change inside a transaction,
+    // which is why that is refused here rather than passed through.
+
+    /// Turns foreign-key enforcement on or off for this connection.
+    ///
+    /// While on, a REFERENCES clause is checked on every insert, update and delete, and its
+    /// ON DELETE / ON UPDATE actions run. `connect` turns it on.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) on an unopened database, inside a transaction
+    ///          (where sqlite3 would silently ignore the change), or while a backup into
+    ///          this database is in progress.
+    METHOD setForeignKeys(boolean on) RETURNS STATUS {
+        IF NOT .db->loaded() THEN {
+            RETURN (FAILURE("database is not connected", FOREIGN::SQLITE_MISUSE))
+        }
+        IF inTransaction() THEN {
+            RETURN (FAILURE("foreign keys cannot be switched inside a transaction", FOREIGN::SQLITE_MISUSE))
+        }
+        String value = "OFF"
+        IF on THEN { value = "ON" }
+        IF .exec(("PRAGMA foreign_keys = $1")->format(value) INTO DBString) THEN { }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE, $ERR_CODE)) }
+        RETURN (SUCCESS)
+    }
+
+    /// Whether foreign keys are enforced on this connection.
+    ///
+    /// Fails:   STATUS FAILURE (SQLITE_MISUSE) when not connected, while a backup into this
+    ///          database is in progress, or when the pragma yields no value.
+    METHOD foreignKeys() RETURNS (boolean on | STATUS status) {
+        IF .pragma("PRAGMA foreign_keys" INTO DBString) THEN {
+            DBString value := $=
+            on = value->equals("1" INTO DBString)
+            RETURN (on)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Returns the text of the first column of the first row a PRAGMA yields.
+    ///
+    /// FAILURE (SQLITE_MISUSE) when it yields no row or NULL; prepare's and step's FAILUREs
+    /// pass through.
+    PRIVATE METHOD pragma(REFERENCE DBString sql) RETURNS (DBString value | STATUS status) {
+        IF .prepare(sql) THEN {
+            Statement q := $=
+            boolean more = FALSE
+            IF q->step() THEN { more = $= }
+            ELSE {
+                status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+                RETURN (status)
+            }
+            IF more THEN {
+                SqlRow row := CREATE SqlRow(q)
+                DBString text := row->getText(0)
+                IF text IS VALID THEN {
+                    value := text
+                    RETURN (value)
+                }
+            }
+            status = FAILURE("the pragma returned no value", FOREIGN::SQLITE_MISUSE)
+            RETURN (status)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Returns the JournalMode sqlite3 names `name`.
+    ///
+    /// sqlite3 names the mode in lower case; anything else is DELETE, its default.
+    PRIVATE METHOD journalModeNamed(REFERENCE DBString name) RETURNS JournalMode {
+        IF name->equals("truncate" INTO DBString) THEN { RETURN (JournalMode.TRUNCATE) }
+        IF name->equals("persist" INTO DBString) THEN { RETURN (JournalMode.PERSIST) }
+        IF name->equals("memory" INTO DBString) THEN { RETURN (JournalMode.MEMORY) }
+        IF name->equals("wal" INTO DBString) THEN { RETURN (JournalMode.WAL) }
+        IF name->equals("off" INTO DBString) THEN { RETURN (JournalMode.OFF) }
+        RETURN (JournalMode.DELETE)
+    }
+
+    /// Closes the connection, first finishing any backup into it (its result is dropped).
+    ///
+    /// An open transaction is rolled back. A Statement or Blob still open keeps sqlite3's
+    /// connection alive until it is finalized or closed. Closing one that is not open is a
+    /// no-op SUCCESS, and every later call that needs the connection is SQLITE_MISUSE.
+    ///
+    /// Fails:   STATUS FAILURE carrying sqlite3_close_v2's code if it refuses the handle,
+    ///          which it does only for an invalid one; the handle is released either way.
+    MODIFY METHOD close() RETURNS STATUS {
+        STATUS result = SUCCESS
+        UNSAFE {
+            IF opaque[SQLITE3_BACKUP]->unwrap(.backup) THEN {
+                SQLITE3_BACKUP pending := $=
+                int32 dropped := FOREIGN::sqlite3_backup_finish(pending)
+            }
+            IF opaque[SQLITE3]->unwrap(.db) THEN {
+                SQLITE3 handle := $=
+                int32 rc := FOREIGN::sqlite3_close_v2(handle)
+                IF rc != FOREIGN::SQLITE_OK THEN {
+                    result = FAILURE("sqlite3_close_v2 failed", rc)
+                }
+            }
+        }
+        RETURN (result)
+    }
+
+    /// Finishes any backup into this database, then closes the connection (rolling back an
+    /// open transaction); both results are dropped.
+    CLEANUP {
+        UNSAFE {
+            IF opaque[SQLITE3_BACKUP]->unwrap(.backup) THEN {
+                SQLITE3_BACKUP pending := $=
+                int32 dropped := FOREIGN::sqlite3_backup_finish(pending)
+            }
+            IF opaque[SQLITE3]->unwrap(.db) THEN {
+                SQLITE3 handle := $=
+                int32 ignored := FOREIGN::sqlite3_close_v2(handle)
+            }
+        }
+    }
+}

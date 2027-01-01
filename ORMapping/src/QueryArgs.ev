@@ -1,0 +1,129 @@
+// QueryArgs.ev — the values bound to a `find` query's `?`s (ormapping-design.md §4.2).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// A generated `<Name>Map.find(tx, where, args)` binds these, in order, to the `?`s in its
+/// WHERE clause: values are always bound, never spliced into the SQL.
+///     ORMapping::QueryArgs args := CREATE ORMapping::QueryArgs()
+///     args->addText("JFK")
+///     FlightLegMap.find(tx, "origin = ? AND departure > ?", args)
+CLASS QueryArgs {
+    // Each argument's kind, in the order added.
+    PRIVATE int32[] kinds           // 0 text, 1 int64, 2 float64, 3 identity
+    // The text arguments.
+    PRIVATE String[] texts
+    // The int64 arguments, booleans and dates included.
+    PRIVATE int64[] ints
+    // The float64 arguments.
+    PRIVATE float64[] floats
+    // The identity arguments, as uint128 values.
+    PRIVATE uint128[] identities
+    // Parallel to `kinds`.
+    PRIVATE int64[] slot            // each argument's index in its own kind's array
+
+    /// Creates an empty argument list.
+    INIT() {
+        .kinds := CREATE int32[](0)
+        .texts := CREATE String[](0)
+        .ints := CREATE int64[](0)
+        .floats := CREATE float64[](0)
+        .identities := CREATE uint128[](0)
+        .slot := CREATE int64[](0)
+    }
+
+    /// Adds a copy of `v` as the next argument, bound as text.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD addText(REFERENCE String v) {
+        .kinds[.kinds.length] = 0
+        .slot[.slot.length] = .texts.length
+        .texts[.texts.length] := DUPLICATE v
+    }
+
+    /// Adds `v` as the next argument, bound as an integer.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD addInt64(int64 v) {
+        .kinds[.kinds.length] = 1
+        .slot[.slot.length] = .ints.length
+        .ints[.ints.length] = v
+    }
+
+    /// Adds `v` as the next argument, bound as the integer 1 or 0.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD addBoolean(boolean v) {
+        int64 n = 0
+        IF v THEN { n = 1 }
+        addInt64(n)
+    }
+
+    /// Adds `v` as the next argument, bound as an integer: milliseconds since the Unix epoch.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD addDate(REFERENCE DateTime v) { addInt64(v->getEpochMs()) }
+
+    /// Adds `v` as the next argument, bound as a float.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD addFloat64(float64 v) {
+        .kinds[.kinds.length] = 2
+        .slot[.slot.length] = .floats.length
+        .floats[.floats.length] = v
+    }
+
+    /// Adds a link as the next argument: the identity of the linked object, bound as its
+    /// 16-byte BLOB.
+    ///
+    /// Resolve a new object's key with `tx->resolve()` first: a session-local key matches no
+    /// row.
+    ///
+    /// Fails:   never.
+    MODIFY METHOD addIdentity(ObjectIdentity v) {
+        .kinds[.kinds.length] = 3
+        .slot[.slot.length] = .identities.length
+        .identities[.identities.length] = v.oid
+    }
+
+    /// Returns how many arguments have been added.
+    ///
+    /// Fails:   never.
+    METHOD count() RETURNS int64 { RETURN (.kinds.length) }
+
+    /// Binds every argument, the first to `?` number 1.
+    ///
+    /// Stops at the first that fails, leaving those before it bound. A `?` with no argument is
+    /// left as it was (NULL on a freshly compiled statement).
+    ///
+    /// Expects: q has not been stepped since it was compiled or last reset.
+    /// Fails:   STATUS FAILURE ("query argument <n>: <message>") when a bind fails: SQLITE_RANGE
+    ///          for more arguments than the query has `?`s, or sqlite3 refusing the bind.
+    METHOD bindAll(MUTABLE REFERENCE SQLite::Statement q) RETURNS STATUS {
+        FOR (int64 i = 0; i < .kinds.length; i++) {
+            int32 at = NumericUtilities.truncateToInt32(i + 1)
+            int64 k = .slot[i]
+            STATUS bound = SUCCESS
+            IF .kinds[i] == 0 THEN {
+                SQLite::DBString t := .texts[k] INTO SQLite::DBString
+                bound = q->bindText(at, t)
+            }
+            IF .kinds[i] == 1 THEN { bound = q->bindInt64(at, .ints[k]) }
+            IF .kinds[i] == 2 THEN { bound = q->bindFloat64(at, .floats[k]) }
+            IF .kinds[i] == 3 THEN {
+                ObjectIdentity id := CREATE ObjectIdentity(.identities[k])
+                binary[] b = id->toBytes()
+                bound = q->bindBlob(at, b)
+            }
+            MATCH bound {
+                WHEN SUCCESS: { }
+                WHEN PARTIAL_SUCCESS(m): { }
+                WHEN FAILURE(m): { RETURN (FAILURE(("query argument $1:s: $2")->format(at, m))) }
+            }
+        }
+        RETURN (SUCCESS)
+    }
+}

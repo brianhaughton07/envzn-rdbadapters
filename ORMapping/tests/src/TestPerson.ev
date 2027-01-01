@@ -1,0 +1,165 @@
+// TestPerson.ev — an entity written the way ORGenerator will emit one.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS TestPerson EXTENDS ORMapping::ManagedEntity IMPLEMENTS Equatable OF TestPerson, Comparable OF TestPerson {
+    /// This person's data while transient; EMPTY once added to a Session.
+    PROTECTED TestPersonRep transientRep
+
+    /// A new, transient person.
+    INIT() {
+        SUPER()
+        .transientRep := CREATE TestPersonRep()
+    }
+
+    /// A name for an existing row.
+    INIT(ORMapping::ObjectIdentity id) {
+        SUPER(id)
+        .transientRep = EMPTY
+    }
+
+    /// A transient person owning `rep`: for `clone()`.
+    INIT(TestPersonRep rep) {
+        SUPER()
+        .transientRep := rep
+    }
+
+    OVERRIDE METHOD typeName() RETURNS String { RETURN ("TestPerson") }
+
+    OVERRIDE METHOD isTransient() RETURNS boolean { RETURN (.transientRep IS VALID) }
+
+    OVERRIDE MODIFY METHOD release(ORMapping::ObjectIdentity key) RETURNS (ORMapping::ManagedRep rep | STATUS status) {
+        IF .transientRep IS VALID THEN {
+            rep := .transientRep
+            .transientRep = EMPTY
+            .oid = key
+            RETURN (rep)
+        }
+        status = FAILURE("TestPerson is not transient: only a transient object can be added")
+        RETURN (status)
+    }
+
+    /// Managed: a second name for the same row. Transient: a second new person with a copy
+    /// of the data.
+    OVERRIDE METHOD clone() RETURNS TestPerson {
+        IF .transientRep IS VALID THEN {
+            TestPerson copy := CREATE TestPerson(.transientRep->copyRep())
+            RETURN (copy)
+        }
+        ORMapping::ObjectIdentity id := .oid->clone()     // WORKAROUND gh #515
+        TestPerson name := CREATE TestPerson(id)
+        RETURN (name)
+    }
+
+    METHOD equals(REFERENCE TestPerson other) RETURNS boolean {
+        IF isTransient() OR other->isTransient() THEN { RETURN (FALSE) }
+        ORMapping::ObjectIdentity mine := .oid->clone()
+        RETURN (mine->equals(other->identity()))
+    }
+
+    METHOD isLessThan(REFERENCE TestPerson other) RETURNS boolean {
+        IF isTransient() OR other->isTransient() THEN { RETURN (FALSE) }
+        ORMapping::ObjectIdentity mine := .oid->clone()
+        RETURN (mine->isLessThan(other->identity()))
+    }
+
+    // ── through a transaction ──
+
+    METHOD name(MUTABLE REFERENCE ORMapping::Transaction tx) RETURNS (String value | STATUS status) {
+        ORMapping::ObjectIdentity id := .oid->clone()     // WORKAROUND gh #515
+        IF ensureLoaded(tx) IS FAILURE THEN {
+            status = ensureLoaded(tx)
+            RETURN (status)
+        }
+        IF tx->lendAs[TestPersonRep](id, FALSE) THEN {
+            MUTABLE REFERENCE TestPersonRep r =@ $RETURNED
+            value := r->name()
+            RETURN (value)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE) }
+        RETURN (status)
+    }
+
+    METHOD age(MUTABLE REFERENCE ORMapping::Transaction tx) RETURNS (int64 value | STATUS status) {
+        ORMapping::ObjectIdentity id := .oid->clone()     // WORKAROUND gh #515
+        IF ensureLoaded(tx) IS FAILURE THEN {
+            status = ensureLoaded(tx)
+            RETURN (status)
+        }
+        IF tx->lendAs[TestPersonRep](id, FALSE) THEN {
+            MUTABLE REFERENCE TestPersonRep r =@ $RETURNED
+            value = r->age()
+            RETURN (value)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE) }
+        RETURN (status)
+    }
+
+    METHOD setName(MUTABLE REFERENCE ORMapping::Transaction tx, REFERENCE String n) RETURNS STATUS {
+        ORMapping::ObjectIdentity id := .oid->clone()     // WORKAROUND gh #515
+        IF ensureLoaded(tx) IS FAILURE THEN { RETURN (ensureLoaded(tx)) }
+        willSave()
+        IF tx->lendAs[TestPersonRep](id, TRUE) THEN {
+            MUTABLE REFERENCE TestPersonRep r =@ $RETURNED
+            r->setName(n)
+        }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        didSave()
+        RETURN (SUCCESS)
+    }
+
+    METHOD setAge(MUTABLE REFERENCE ORMapping::Transaction tx, int64 a) RETURNS STATUS {
+        ORMapping::ObjectIdentity id := .oid->clone()     // WORKAROUND gh #515
+        IF ensureLoaded(tx) IS FAILURE THEN { RETURN (ensureLoaded(tx)) }
+        IF tx->lendAs[TestPersonRep](id, TRUE) THEN {
+            MUTABLE REFERENCE TestPersonRep r =@ $RETURNED
+            r->setAge(a)
+        }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        RETURN (SUCCESS)
+    }
+
+    // ── transient: no transaction ──
+
+    METHOD name() RETURNS (String value | STATUS status) {
+        IF .transientRep IS VALID THEN {
+            value := .transientRep->name()
+            RETURN (value)
+        }
+        status = FAILURE("TestPerson is not transient: pass a transaction")
+        RETURN (status)
+    }
+
+    MODIFY METHOD setName(REFERENCE String n) RETURNS STATUS {
+        IF .transientRep IS VALID THEN {
+            .transientRep->setName(n)
+            RETURN (SUCCESS)
+        }
+        RETURN (FAILURE("TestPerson is not transient: pass a transaction"))
+    }
+
+    MODIFY METHOD setAge(int64 a) RETURNS STATUS {
+        IF .transientRep IS VALID THEN {
+            .transientRep->setAge(a)
+            RETURN (SUCCESS)
+        }
+        RETURN (FAILURE("TestPerson is not transient: pass a transaction"))
+    }
+
+    // Loads the Rep into the transaction's Session if it isn't there.
+    PRIVATE METHOD ensureLoaded(MUTABLE REFERENCE ORMapping::Transaction tx) RETURNS STATUS {
+        ORMapping::ObjectIdentity id := .oid->clone()     // WORKAROUND gh #515
+        IF NOT tx->isActive() THEN { RETURN (FAILURE("unable to access TestPerson outside of a Session")) }
+        IF tx->holds(id) THEN { RETURN (SUCCESS) }
+        IF id->isSessionLocal() THEN { RETURN (FAILURE("this TestPerson was discarded")) }
+        IF TestPersonMap.load(tx, id) THEN {
+            TestPersonRep rep := $RETURNED
+            RETURN (tx->adopt(rep))
+        }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+    }
+}

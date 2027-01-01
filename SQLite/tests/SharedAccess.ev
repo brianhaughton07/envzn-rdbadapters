@@ -1,0 +1,247 @@
+// SharedAccess.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// V2 Phase 5 — several tasks, one database. setBusyTimeout / busyTimeout and
+// setJournalMode / journalMode, then the two patterns: one connection per task
+// over a WAL file (with and without waiting), and one connection shared
+// through a SHARED CLASS monitor. Refusals are checked by message: a bare
+// STATUS's code can't be read until gh #466.
+CLASS SharedAccess {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("V2 concurrency: the busy timeout")
+        SQLite::Database mem := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectStatusSuccess("connect()", mem->connect())
+        r->expectInt("busyTimeout() is 0 by default", timeoutOf(mem), 0)
+        r->expectStatusSuccess("setBusyTimeout(2500)", mem->setBusyTimeout(2500))
+        r->expectInt("busyTimeout() is 2500", timeoutOf(mem), 2500)
+        r->expectStatusSuccess("setBusyTimeout(0) turns waiting off", mem->setBusyTimeout(0))
+        r->expectInt("busyTimeout() is 0 again", timeoutOf(mem), 0)
+        r->expectString("a negative timeout is refused", messageOf(mem->setBusyTimeout(-1)), "a busy timeout cannot be -1 ms")
+        r->expectInt("and changes nothing", timeoutOf(mem), 0)
+        SQLite::Database unopened := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectString("setBusyTimeout() before connect()", messageOf(unopened->setBusyTimeout(10)), "database is not connected")
+        r->expectInt("busyTimeout() before connect() fails", timeoutOf(unopened), -1)
+
+        r->beginSection("V2 concurrency: journal modes")
+        String file = "/tmp/envzn_sqlite_wal.db"
+        SQLite::Database setup := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE_CREATE)
+        r->expectStatusSuccess("connect() a file", setup->connect())
+        r->expectString("start from DELETE", setMode(setup, SQLite::JournalMode.DELETE), "DELETE")
+        r->expectString("journalMode() is DELETE", currentMode(setup), "DELETE")
+        r->expectString("TRUNCATE", setMode(setup, SQLite::JournalMode.TRUNCATE), "TRUNCATE")
+        r->expectString("PERSIST", setMode(setup, SQLite::JournalMode.PERSIST), "PERSIST")
+        r->expectString("MEMORY", setMode(setup, SQLite::JournalMode.MEMORY), "MEMORY")
+        r->expectString("OFF", setMode(setup, SQLite::JournalMode.OFF), "OFF")
+        r->expectString("back to DELETE", setMode(setup, SQLite::JournalMode.DELETE), "DELETE")
+        r->expectStatusSuccess("beginTransaction()", setup->beginTransaction())
+        r->expectString("WAL can't be entered inside a transaction", setMode(setup, SQLite::JournalMode.WAL), "<failed: cannot change into wal mode from within a transaction>")
+        r->expectStatusSuccess("rollbackTransaction()", setup->rollbackTransaction())
+        r->expectString("WAL", setMode(setup, SQLite::JournalMode.WAL), "WAL")
+        r->expectString("journalMode() is WAL", currentMode(setup), "WAL")
+        r->expectBool("the table", runs(setup, "DROP TABLE IF EXISTS w; CREATE TABLE w (task INTEGER, i INTEGER)"), TRUE)
+        SQLite::Database second := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE)
+        r->expectStatusSuccess("a second connection", second->connect())
+        r->expectString("WAL is a property of the file", currentMode(second), "WAL")
+        r->expectStatusSuccess("close() it", second->close())
+        r->expectString("an in-memory database stays MEMORY when asked for WAL", setMode(mem, SQLite::JournalMode.WAL), "MEMORY")
+        r->expectString("it can be OFF", setMode(mem, SQLite::JournalMode.OFF), "OFF")
+        r->expectString("journalMode() before connect() fails", currentMode(unopened), "<failed: database is not connected>")
+        r->expectString("setJournalMode() before connect() fails", setMode(unopened, SQLite::JournalMode.WAL), "<failed: database is not connected>")
+
+        r->beginSection("V2 concurrency: four tasks, a connection each, WAL and a 5 s timeout")
+        Channel[int64] oks := CREATE Channel[int64](8, BackpressurePolicy.BLOCK)
+        Channel[int64] busies := CREATE Channel[int64](8, BackpressurePolicy.BLOCK)
+        Channel[int64] others := CREATE Channel[int64](8, BackpressurePolicy.BLOCK)
+        CONCURRENT {
+            PARALLEL {
+                Writer w := CREATE Writer()
+                w->work(1, 500, 5000)
+                oks->send(w->ok())
+                busies->send(w->busy())
+                others->send(w->other())
+            }
+            PARALLEL {
+                Writer w := CREATE Writer()
+                w->work(2, 500, 5000)
+                oks->send(w->ok())
+                busies->send(w->busy())
+                others->send(w->other())
+            }
+            PARALLEL {
+                Writer w := CREATE Writer()
+                w->work(3, 500, 5000)
+                oks->send(w->ok())
+                busies->send(w->busy())
+                others->send(w->other())
+            }
+            PARALLEL {
+                Writer w := CREATE Writer()
+                w->work(4, 500, 5000)
+                oks->send(w->ok())
+                busies->send(w->busy())
+                others->send(w->other())
+            }
+        }
+        r->expectInt("every insert succeeded", drained(oks), 2000)
+        r->expectInt("none came back busy", drained(busies), 0)
+        r->expectInt("none failed otherwise", drained(others), 0)
+        r->expectInt("2000 rows are in the file", count(setup, "SELECT count(*) FROM w"), 2000)
+        r->expectInt("from 4 tasks", count(setup, "SELECT count(DISTINCT task) FROM w"), 4)
+        r->expectInt("500 from each", count(setup, "SELECT min(c) FROM (SELECT count(*) AS c FROM w GROUP BY task)"), 500)
+
+        r->beginSection("V2 concurrency: four tasks with no timeout fail only as BUSY")
+        r->expectBool("empty the table", runs(setup, "DELETE FROM w"), TRUE)
+        Channel[int64] oks0 := CREATE Channel[int64](8, BackpressurePolicy.BLOCK)
+        Channel[int64] busies0 := CREATE Channel[int64](8, BackpressurePolicy.BLOCK)
+        Channel[int64] others0 := CREATE Channel[int64](8, BackpressurePolicy.BLOCK)
+        CONCURRENT {
+            PARALLEL {
+                Writer w := CREATE Writer()
+                w->work(1, 500, 0)
+                oks0->send(w->ok())
+                busies0->send(w->busy())
+                others0->send(w->other())
+            }
+            PARALLEL {
+                Writer w := CREATE Writer()
+                w->work(2, 500, 0)
+                oks0->send(w->ok())
+                busies0->send(w->busy())
+                others0->send(w->other())
+            }
+            PARALLEL {
+                Writer w := CREATE Writer()
+                w->work(3, 500, 0)
+                oks0->send(w->ok())
+                busies0->send(w->busy())
+                others0->send(w->other())
+            }
+            PARALLEL {
+                Writer w := CREATE Writer()
+                w->work(4, 500, 0)
+                oks0->send(w->ok())
+                busies0->send(w->busy())
+                others0->send(w->other())
+            }
+        }
+        int64 landed = drained(oks0)
+        int64 refused = drained(busies0)
+        r->expectInt("every failure was a form of BUSY", drained(others0), 0)
+        r->expectInt("every insert either landed or was BUSY", landed + refused, 2000)
+        r->expectInt("exactly the ones that landed are in the file", count(setup, "SELECT count(*) FROM w"), landed)
+        r->expectStatusSuccess("close() the setup connection", setup->close())
+
+        r->beginSection("V2 concurrency: one connection shared through a SHARED CLASS monitor")
+        SharedStore store := CREATE SharedStore()
+        r->expectStatusSuccess("open() it", store->open())
+        r->expectBool("the table", store->run("CREATE TABLE t (task INTEGER, i INTEGER)"), TRUE)
+        Channel[int64] failures := CREATE Channel[int64](4, BackpressurePolicy.BLOCK)
+        CONCURRENT {
+            PARALLEL {
+                int64 failed = 0
+                FOR (int32 i = 0; i < 500; i++) {
+                    IF NOT store->run(("INSERT INTO t VALUES (1, $1)")->format(i)) THEN { failed = failed + 1 }
+                }
+                failures->send(failed)
+            }
+            PARALLEL {
+                int64 failed = 0
+                FOR (int32 i = 0; i < 500; i++) {
+                    IF NOT store->run(("INSERT INTO t VALUES (2, $1)")->format(i)) THEN { failed = failed + 1 }
+                }
+                failures->send(failed)
+            }
+        }
+        r->expectInt("no insert failed", drained(failures), 0)
+        r->expectInt("1000 rows", store->count("SELECT count(*) FROM t"), 1000)
+        r->expectInt("500 from each task", store->count("SELECT max(c) - min(c) FROM (SELECT count(*) AS c FROM t GROUP BY task)"), 0)
+    }
+
+    METHOD drained(MUTABLE REFERENCE Channel[int64] ch) RETURNS int64 {
+        ch->close()
+        int64 total = 0
+        WHILE ch->receive() DO {
+            int64 got = $=
+            total = total + got
+        }
+        RETURN (total)
+    }
+
+    METHOD timeoutOf(MUTABLE REFERENCE SQLite::Database db) RETURNS int64 {
+        int64 ms = -1
+        IF db->busyTimeout() THEN { ms = $= }
+        RETURN (ms)
+    }
+
+    /// setJournalMode's result as the mode's name, or `<failed: message>`.
+    METHOD setMode(MUTABLE REFERENCE SQLite::Database db, SQLite::JournalMode wanted) RETURNS String {
+        String out = ""
+        IF db->setJournalMode(wanted) THEN {
+            SQLite::JournalMode got = $=
+            out := nameOf(got)
+        }
+        ELSE { out := ("<failed: $1>")->format($ERR_MESSAGE) }
+        RETURN (out)
+    }
+
+    /// journalMode() as the mode's name, or `<failed: message>`.
+    METHOD currentMode(MUTABLE REFERENCE SQLite::Database db) RETURNS String {
+        String out = ""
+        IF db->journalMode() THEN {
+            SQLite::JournalMode got = $=
+            out := nameOf(got)
+        }
+        ELSE { out := ("<failed: $1>")->format($ERR_MESSAGE) }
+        RETURN (out)
+    }
+
+    METHOD nameOf(SQLite::JournalMode mode) RETURNS String {
+        String name = ""
+        MATCH mode {
+            WHEN DELETE: { name = "DELETE" }
+            WHEN TRUNCATE: { name = "TRUNCATE" }
+            WHEN PERSIST: { name = "PERSIST" }
+            WHEN MEMORY: { name = "MEMORY" }
+            WHEN WAL: { name = "WAL" }
+            WHEN OFF: { name = "OFF" }
+        }
+        RETURN (name)
+    }
+
+    /// The message a STATUS carries: "" for SUCCESS.
+    METHOD messageOf(STATUS s) RETURNS String {
+        String why = ""
+        MATCH s {
+            WHEN SUCCESS: { why = "" }
+            WHEN PARTIAL_SUCCESS(m): { why := m }
+            WHEN FAILURE(m): { why := m }
+        }
+        RETURN (why)
+    }
+
+    METHOD count(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS int64 {
+        int64 n = -1
+        SQLite::Statement q := CREATE SQLite::Statement()
+        IF db->prepare(sql INTO SQLite::DBString) THEN { q := $= }
+        boolean more = FALSE
+        IF q->step() THEN { more = $= }
+        IF more THEN {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+            IF row->getInt64(0) THEN { n = $= }
+        }
+        RETURN (n)
+    }
+
+    METHOD runs(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        IF db->exec(sql INTO SQLite::DBString) THEN { ok = TRUE }
+        RETURN (ok)
+    }
+}

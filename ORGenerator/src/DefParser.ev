@@ -1,0 +1,338 @@
+// DefParser.ev — reads one .def file, a line at a time (ormapping-design.md §1.1).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+/// The original Broker's grammar, one declaration per line, `//` to the end of a line a
+/// comment:
+///     CLASS <Name>  |  ABSTRACT CLASS <Name>          (the first declaration)
+///     SUBCLASS <Name>                                 (in an ABSTRACT CLASS)
+///     PARENT <Name>
+///     [REQUIRED] ATTRIBUTE <type>[\[len\]] <name>
+///     [MANDATORY] RELATIONSHIP ONE|MANY <Class> <name> [PROPAGATE-DELETE]
+///     INDEX <name>  |  UNIQUE INDEX <name>
+/// Every error goes to the Diagnostics at its line and column; parsing carries on past it,
+/// so one run reports them all.
+CLASS DefParser {
+    /// Creates a parser; it holds no state between files.
+    INIT() { }
+
+    /// Parses the text of one .def file into a ClassDef, adding every error it finds to d.
+    ///
+    /// Blank lines and `//` comments are skipped. The first declaration must be CLASS or
+    /// ABSTRACT CLASS; when it is not, ORG102 is reported and the rest of the file is not
+    /// read. A file with no declaration at all gets ORG102 at 1:1. Any other bad line is
+    /// reported and skipped, and parsing carries on.
+    ///
+    /// Returns: the class as far as it could be read; complete only when d gained no errors.
+    /// Fails:   never; each error is a diagnostic in d.
+    METHOD parse(REFERENCE String file, REFERENCE String text, MUTABLE REFERENCE Diagnostics d) RETURNS ClassDef {
+        ClassDef c := CREATE ClassDef()
+        c.file := DUPLICATE file
+        String[] lines := text->splitLines()
+        boolean seenClass = FALSE
+        boolean stop = FALSE
+        FOR (int64 i = 0; (i < lines.length) AND (NOT stop); i++) {
+            int32 lineNo = NumericUtilities.truncateToInt32(i + 1)
+            String[] words := CREATE String[](0)
+            int32[] cols := CREATE int32[](0)
+            tokenize(lines[i], words, cols)
+            IF words.length > 0 THEN {
+                IF NOT seenClass THEN {
+                    IF classLine(file, lineNo, words, cols, c, d) THEN { seenClass = TRUE }
+                    ELSE {
+                        d->add(file, lineNo, 1, "ORG102", "the first declaration must be CLASS or ABSTRACT CLASS", "start the file with CLASS <Name>, where <Name> is the file's name")
+                        stop = TRUE
+                    }
+                }
+                ELSE { declaration(file, lineNo, words, cols, c, d) }
+            }
+        }
+        IF (NOT seenClass) AND (NOT stop) THEN {
+            d->add(file, 1, 1, "ORG102", "the first declaration must be CLASS or ABSTRACT CLASS", "start the file with CLASS <Name>, where <Name> is the file's name")
+        }
+        RETURN (c)
+    }
+
+    /// Reads a CLASS <Name> or ABSTRACT CLASS <Name> line into c.
+    ///
+    /// ORG111 when the name is missing; ORG104 when it is not the file's stem; ORG108 for
+    /// anything after it.
+    ///
+    /// Returns: TRUE if this is one (then `c` has its name, unless ORG111 was reported).
+    PRIVATE METHOD classLine(REFERENCE String file, int32 lineNo, REFERENCE String[] words, REFERENCE int32[] cols, MUTABLE REFERENCE ClassDef c, MUTABLE REFERENCE Diagnostics d) RETURNS boolean {
+        int64 at = -1
+        IF words[0]->equals("CLASS") THEN { at = 1 }
+        IF (words[0]->equals("ABSTRACT")) AND (words.length > 1) THEN {
+            IF words[1]->equals("CLASS") THEN {
+                at = 2
+                c.isAbstract = TRUE
+            }
+        }
+        IF at < 0 THEN { RETURN (FALSE) }
+        c.line = lineNo
+        IF words.length <= at THEN {
+            d->add(file, lineNo, 1, "ORG111", "CLASS needs a name", "write CLASS <Name>")
+            RETURN (TRUE)
+        }
+        c.name := DUPLICATE words[at]
+        c.nameColumn = cols[at]
+        String stem := stemOf(file)
+        IF NOT c.name->equals(stem) THEN {
+            d->add(file, lineNo, cols[at], "ORG104", ("class $1 is in $2")->format(c.name, baseOf(file)), ("name the file $1.def, or the class $2")->format(c.name, stem))
+        }
+        leftover(file, lineNo, words, cols, at + 1, d)
+        RETURN (TRUE)
+    }
+
+    /// Reads one line after the CLASS line into c, by its first word or two.
+    ///
+    /// ORG103 for a second CLASS; ORG109 for REQUIRED RELATIONSHIP or MANDATORY ATTRIBUTE;
+    /// ORG110 for a SUBCLASS in a class that is not ABSTRACT; ORG111 for a SUBCLASS or PARENT
+    /// with no name; ORG101 for any other first word.
+    PRIVATE METHOD declaration(REFERENCE String file, int32 lineNo, REFERENCE String[] words, REFERENCE int32[] cols, MUTABLE REFERENCE ClassDef c, MUTABLE REFERENCE Diagnostics d) {
+        String w := DUPLICATE words[0]
+        String second = ""
+        IF words.length > 1 THEN { second := DUPLICATE words[1] }
+        IF w->equals("CLASS") OR w->equals("ABSTRACT") THEN {
+            d->add(file, lineNo, 1, "ORG103", ("a .def holds one class; $1 is declared on line $2")->format(c.name, c.line), "put each class in a .def file of its own")
+            RETURN
+        }
+        IF w->equals("ATTRIBUTE") THEN {
+            attribute(file, lineNo, words, cols, 1, FALSE, c, d)
+            RETURN
+        }
+        IF w->equals("RELATIONSHIP") THEN {
+            relationship(file, lineNo, words, cols, 1, FALSE, c, d)
+            RETURN
+        }
+        IF w->equals("REQUIRED") THEN {
+            IF second->equals("ATTRIBUTE") THEN {
+                attribute(file, lineNo, words, cols, 2, TRUE, c, d)
+                RETURN
+            }
+            IF second->equals("RELATIONSHIP") THEN {
+                d->add(file, lineNo, 1, "ORG109", "REQUIRED marks an ATTRIBUTE; a RELATIONSHIP is MANDATORY", "write MANDATORY RELATIONSHIP")
+                RETURN
+            }
+        }
+        IF w->equals("MANDATORY") THEN {
+            IF second->equals("RELATIONSHIP") THEN {
+                relationship(file, lineNo, words, cols, 2, TRUE, c, d)
+                RETURN
+            }
+            IF second->equals("ATTRIBUTE") THEN {
+                d->add(file, lineNo, 1, "ORG109", "MANDATORY marks a RELATIONSHIP; an ATTRIBUTE is REQUIRED", "write REQUIRED ATTRIBUTE")
+                RETURN
+            }
+        }
+        IF w->equals("INDEX") THEN {
+            index(file, lineNo, words, cols, 1, FALSE, c, d)
+            RETURN
+        }
+        IF (w->equals("UNIQUE")) AND (second->equals("INDEX")) THEN {
+            index(file, lineNo, words, cols, 2, TRUE, c, d)
+            RETURN
+        }
+        IF w->equals("SUBCLASS") THEN {
+            IF NOT c.isAbstract THEN {
+                d->add(file, lineNo, 1, "ORG110", "SUBCLASS belongs in an ABSTRACT CLASS", ("write ABSTRACT CLASS $1, or remove the SUBCLASS line")->format(c.name))
+                RETURN
+            }
+            IF words.length < 2 THEN {
+                d->add(file, lineNo, 1, "ORG111", "SUBCLASS needs a class name", "write SUBCLASS <Name>")
+                RETURN
+            }
+            c->addSubclass(words[1], lineNo, cols[1])
+            leftover(file, lineNo, words, cols, 2, d)
+            RETURN
+        }
+        IF w->equals("PARENT") THEN {
+            IF words.length < 2 THEN {
+                d->add(file, lineNo, 1, "ORG111", "PARENT needs a class name", "write PARENT <Name>")
+                RETURN
+            }
+            c.parent := DUPLICATE words[1]
+            c.parentLine = lineNo
+            c.parentColumn = cols[1]
+            leftover(file, lineNo, words, cols, 2, d)
+            RETURN
+        }
+        d->add(file, lineNo, cols[0], "ORG101", ("'$1' is not a .def keyword")->format(w), "a line starts with CLASS, ABSTRACT CLASS, SUBCLASS, PARENT, [REQUIRED] ATTRIBUTE, [MANDATORY] RELATIONSHIP, INDEX or UNIQUE INDEX")
+    }
+
+    /// Reads a [REQUIRED] ATTRIBUTE <type>[\[len\]] <name> line into c; `at` is the type's word.
+    ///
+    /// ORG105 when the type or name is missing; ORG107 when a [len] is not a positive whole
+    /// number of at most nine digits (the attribute is then dropped); ORG108 for anything
+    /// after the name. The type itself is checked later, by the Validator.
+    PRIVATE METHOD attribute(REFERENCE String file, int32 lineNo, REFERENCE String[] words, REFERENCE int32[] cols, int64 at, boolean required, MUTABLE REFERENCE ClassDef c, MUTABLE REFERENCE Diagnostics d) {
+        IF words.length < at + 2 THEN {
+            int32 col = cols[words.length - 1]
+            IF words.length > at THEN { col = cols[at] }
+            d->add(file, lineNo, col, "ORG105", "ATTRIBUTE needs a type and a name", "write [REQUIRED] ATTRIBUTE <type> <name>, e.g. ATTRIBUTE string[64] name")
+            RETURN
+        }
+        AttributeDef a := CREATE AttributeDef()
+        String typeWord := DUPLICATE words[at]
+        int64 open = -1
+        FOR (int64 i = 0; i < typeWord->length(); i++) {
+            IF (open < 0) AND (typeWord[i] == '[') THEN { open = i }
+        }
+        IF open < 0 THEN { a.typeName := DUPLICATE typeWord }
+        ELSE {
+            a.typeName := typeWord->substring(0, open)
+            int64 last = typeWord->length() - 1
+            int32 len = -1
+            IF (last > open + 1) AND (typeWord[last] == ']') THEN {
+                len = positiveNumber(typeWord->substring(open + 1, last - open - 1))
+            }
+            IF len <= 0 THEN {
+                d->add(file, lineNo, cols[at], "ORG107", ("the length in '$1' must be a positive whole number")->format(typeWord), "write the length in digits, e.g. string[64]")
+                RETURN
+            }
+            a.length = len
+        }
+        a.name := DUPLICATE words[at + 1]
+        a.required = required
+        a.line = lineNo
+        a.column = cols[at + 1]
+        a.typeColumn = cols[at]
+        IF c.attributes->append(a) IS FAILURE THEN { UNREACHABLE! }
+        leftover(file, lineNo, words, cols, at + 2, d)
+    }
+
+    /// Reads a [MANDATORY] RELATIONSHIP ONE|MANY <Class> <name> [PROPAGATE-DELETE] line into c;
+    /// `at` is ONE/MANY.
+    ///
+    /// The PROPAGATE-DELETE word is written with its brackets: `[PROPAGATE-DELETE]`. ORG106
+    /// when ONE/MANY, the class or the name is missing; ORG108 for anything left after them.
+    PRIVATE METHOD relationship(REFERENCE String file, int32 lineNo, REFERENCE String[] words, REFERENCE int32[] cols, int64 at, boolean mandatory, MUTABLE REFERENCE ClassDef c, MUTABLE REFERENCE Diagnostics d) {
+        boolean shaped = words.length >= at + 3
+        IF shaped THEN { shaped = words[at]->equals("ONE") OR words[at]->equals("MANY") }
+        IF NOT shaped THEN {
+            int32 col = cols[words.length - 1]
+            IF words.length > at THEN { col = cols[at] }
+            d->add(file, lineNo, col, "ORG106", "RELATIONSHIP needs ONE or MANY, a class and a name", "write [MANDATORY] RELATIONSHIP ONE|MANY <Class> <name> [PROPAGATE-DELETE]")
+            RETURN
+        }
+        RelationshipDef rel := CREATE RelationshipDef()
+        rel.isMany = words[at]->equals("MANY")
+        rel.target := DUPLICATE words[at + 1]
+        rel.targetColumn = cols[at + 1]
+        rel.name := DUPLICATE words[at + 2]
+        rel.column = cols[at + 2]
+        rel.mandatory = mandatory
+        rel.line = lineNo
+        int64 next = at + 3
+        IF words.length > next THEN {
+            IF words[next]->equals("[PROPAGATE-DELETE]") THEN {
+                rel.propagate = TRUE
+                next = next + 1
+            }
+        }
+        IF c.relationships->append(rel) IS FAILURE THEN { UNREACHABLE! }
+        leftover(file, lineNo, words, cols, next, d)
+    }
+
+    /// Reads an INDEX <name> or UNIQUE INDEX <name> line into c; `at` is the name's word.
+    ///
+    /// ORG111 when the name is missing; ORG108 for anything after it. The name is not checked
+    /// against the class's attributes or relationships.
+    PRIVATE METHOD index(REFERENCE String file, int32 lineNo, REFERENCE String[] words, REFERENCE int32[] cols, int64 at, boolean unique, MUTABLE REFERENCE ClassDef c, MUTABLE REFERENCE Diagnostics d) {
+        IF words.length <= at THEN {
+            d->add(file, lineNo, 1, "ORG111", "INDEX needs the name of an attribute or ONE relationship", "write INDEX <name> or UNIQUE INDEX <name>")
+            RETURN
+        }
+        IndexDef x := CREATE IndexDef()
+        x.column := DUPLICATE words[at]
+        x.unique = unique
+        x.line = lineNo
+        x.nameColumn = cols[at]
+        IF c.indexes->append(x) IS FAILURE THEN { UNREACHABLE! }
+        leftover(file, lineNo, words, cols, at + 1, d)
+    }
+
+    /// Reports ORG108 at word `from` if the line goes on that far: anything from it on is an
+    /// error.
+    PRIVATE METHOD leftover(REFERENCE String file, int32 lineNo, REFERENCE String[] words, REFERENCE int32[] cols, int64 from, MUTABLE REFERENCE Diagnostics d) {
+        IF words.length > from THEN {
+            d->add(file, lineNo, cols[from], "ORG108", ("'$1' is left over at the end of the line")->format(words[from]), "remove it, or make it a // comment")
+        }
+    }
+
+    /// Appends the words of a line to words, and the 1-based column each starts at to cols; a
+    /// `//` comment is dropped.
+    ///
+    /// Words are split at space, tab and CR. The first `//` ends the line wherever it is, even
+    /// inside a word.
+    PRIVATE METHOD tokenize(REFERENCE String line, MUTABLE REFERENCE String[] words, MUTABLE REFERENCE int32[] cols) {
+        int64 end = line->length()
+        boolean cut = FALSE
+        FOR (int64 i = 0; (i + 1 < line->length()) AND (NOT cut); i++) {
+            IF (line[i] == '/') AND (line[i + 1] == '/') THEN {
+                end = i
+                cut = TRUE
+            }
+        }
+        int64 i = 0
+        WHILE i < end DO {
+            IF isSpace(line[i]) THEN { i = i + 1 }
+            ELSE {
+                int64 start = i
+                boolean inWord = TRUE
+                WHILE inWord DO {
+                    i = i + 1
+                    IF i >= end THEN { inWord = FALSE }
+                    ELSE {
+                        IF isSpace(line[i]) THEN { inWord = FALSE }
+                    }
+                }
+                words[words.length] := line->substring(start, i - start)
+                cols[cols.length] = NumericUtilities.truncateToInt32(start + 1)
+            }
+        }
+    }
+
+    /// Whether ch separates words: a space, tab or CR.
+    PRIVATE METHOD isSpace(char32 ch) RETURNS boolean { RETURN ((ch == ' ') OR (ch == '\t') OR (ch == '\r')) }
+
+    /// Returns the digits of `s` as a number, or -1 if `s` is not all digits (or too long).
+    ///
+    /// Too long is more than nine digits, so the value always fits an int32. "0" reads as 0,
+    /// not -1; the caller rejects it.
+    PRIVATE METHOD positiveNumber(REFERENCE String s) RETURNS int32 {
+        IF (s->length() == 0) OR (s->length() > 9) THEN { RETURN (-1) }
+        String digits = "0123456789"
+        int32 value = 0
+        FOR (int64 i = 0; i < s->length(); i++) {
+            int32 digit = -1
+            FOR (int32 k = 0; k < 10; k++) {
+                IF s[i] == digits[k] THEN { digit = k }
+            }
+            IF digit < 0 THEN { RETURN (-1) }
+            value = value * 10 + digit
+        }
+        RETURN (value)
+    }
+
+    /// Returns the file name after the last `/`: "dir/Person.def" → "Person.def".
+    PRIVATE METHOD baseOf(REFERENCE String file) RETURNS String {
+        int64 slash = -1
+        FOR (int64 i = 0; i < file->length(); i++) {
+            IF file[i] == '/' THEN { slash = i }
+        }
+        RETURN (file->substring(slash + 1, file->length() - slash - 1))
+    }
+
+    /// Returns the file name without its directory or a `.def` ending: "dir/Person.def" →
+    /// "Person".
+    PRIVATE METHOD stemOf(REFERENCE String file) RETURNS String {
+        String base := baseOf(file)
+        IF base->endsWith(".def") THEN { RETURN (base->substring(0, base->length() - 4)) }
+        RETURN (base)
+    }
+}

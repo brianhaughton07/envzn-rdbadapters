@@ -1,0 +1,4 @@
+CLASS Location
+REQUIRED ATTRIBUTE string[8] code             // an airport code, or "ENROUTE"
+ATTRIBUTE string[128] name
+UNIQUE INDEX code

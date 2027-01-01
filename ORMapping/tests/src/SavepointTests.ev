@@ -1,0 +1,221 @@
+// SavepointTests.ev — R3: levels, savepoints, rollback, and CLEANUP (ormapping-design.md §5.4).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS SavepointTests {
+    INIT() { }
+
+    METHOD must(MUTABLE REFERENCE evTest::TestRunner r, STATUS st) {
+        IF st IS FAILURE THEN {
+            Probe p := CREATE Probe()
+            r->fail("unexpected FAILURE", p->messageOf(st))
+        }
+    }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        Probe p := CREATE Probe()
+        Rows rows := CREATE Rows()
+        ORMapping::ORMapper m := CREATE ORMapping::ORMapper()
+        must(r, m->register("t", ":memory:"))
+        must(r, TestPersonMap.createTable(m->brokerFor("t")))
+        ORMapping::Session s := CREATE ORMapping::Session(m, "t")
+        must(r, s->open())
+        ORMapping::ObjectIdentity bobId := rows->seed(m, "Bob", 1)
+        ORMapping::ObjectIdentity annId := rows->seed(m, "Ann", 2)
+        TestPerson bob := CREATE TestPerson(bobId)
+        TestPerson ann := CREATE TestPerson(annId)
+
+        r->beginSection("R3 savepoints: rollback returns to the savepoint; the level stays open")
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            must(r, bob->setName(tx, "X"))
+            must(r, tx->savepoint())
+            must(r, ann->setName(tx, "Y"))
+            must(r, tx->rollback())
+            r->expectBool("still active after the rollback", tx->isActive(), TRUE)
+            r->expectInt("still level 1", tx->level(), 1)
+            r->expectString("X kept", rows->seen(bob, tx), "X")
+            r->expectString("Y undone", rows->seen(ann, tx), "Ann")
+            must(r, ann->setName(tx, "Z"))
+            must(r, tx->rollback())
+            r->expectString("a second rollback returns to the same savepoint", rows->seen(ann, tx), "Ann")
+            must(r, ann->setName(tx, "Z"))
+            must(r, tx->commit())
+        }
+        r->expectString("committed: X", rows->name(m, bobId), "X")
+        r->expectString("committed: Z", rows->name(m, annId), "Z")
+
+        r->beginSection("R3 savepoints: rollback with no savepoint returns to begin()")
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            must(r, bob->setName(tx, "gone"))
+            must(r, tx->rollback())
+            r->expectString("back to the level's start", rows->seen(bob, tx), "X")
+            r->expectBool("and still open", tx->isActive(), TRUE)
+            must(r, tx->commit())
+        }
+        r->expectString("nothing written", rows->name(m, bobId), "X")
+
+        r->beginSection("R3 savepoints: the worked example, with a named savepoint")
+        TestPerson carl := CREATE TestPerson()
+        must(r, carl->setName("Carl-B"))
+        {
+            ORMapping::Transaction tx1 := CREATE ORMapping::Transaction(s, m)
+            must(r, tx1->begin())
+            must(r, bob->setName(tx1, "Bob-L1"))
+            {
+                ORMapping::Transaction tx2 := CREATE ORMapping::Transaction(s, m)
+                must(r, tx2->begin())
+                r->expectString("the nested begin() flushed level 1's change", rows->name(m, bobId), "Bob-L1")
+                must(r, ann->setName(tx2, "Ann-A"))
+                must(r, tx2->savepoint("s2"))
+                r->expectString("the savepoint flushed A", rows->name(m, annId), "Ann-A")
+                {
+                    ORMapping::Transaction tx3 := CREATE ORMapping::Transaction(s, m)
+                    must(r, tx3->begin())
+                    r->expectInt("level 3", tx3->level(), 3)
+                    must(r, bob->setName(tx3, "Bob-B"))
+                    must(r, tx3->add(carl))
+                    must(r, tx3->savepoint())
+                    r->expectString("level 3's flush wrote B", rows->name(m, bobId), "Bob-B")
+                    r->expectInt("and inserted Carl", rows->count(m), 3)
+                    must(r, tx3->commit())
+                }
+                must(r, tx2->rollback("s2"))
+                r->expectString("B undone", rows->seen(bob, tx2), "Bob-L1")
+                r->expectString("A kept", rows->seen(ann, tx2), "Ann-A")
+                r->expectString("Carl discarded from the Session", rows->seen(carl, tx2), "<this TestPerson was discarded>")
+                r->expectInt("and from the database", rows->count(m), 2)
+                must(r, tx2->commit())
+            }
+            must(r, tx1->commit())
+        }
+        r->expectString("db: Bob-L1", rows->name(m, bobId), "Bob-L1")
+        r->expectString("db: Ann-A", rows->name(m, annId), "Ann-A")
+        r->expectInt("db: no Carl", rows->count(m), 2)
+
+        r->beginSection("R3 savepoints: named savepoints and their PANICs")
+        {
+            ORMapping::Transaction tx1 := CREATE ORMapping::Transaction(s, m)
+            must(r, tx1->begin())
+            must(r, tx1->savepoint("a"))
+            must(r, bob->setName(tx1, "a1"))
+            must(r, tx1->savepoint("b"))
+            must(r, bob->setName(tx1, "b1"))
+            must(r, tx1->savepoint("c"))
+            must(r, bob->setName(tx1, "c1"))
+            must(r, tx1->rollback("b"))
+            r->expectString("rollback(b): the state at b", rows->seen(bob, tx1), "a1")
+            String e1 = ""
+            TRY { must(r, tx1->rollback("c")) }
+            RECOVER (ORMapping::SavepointError e) { e1 := e->message() }
+            r->expectString("rollback to the discarded c", e1, "no savepoint named 'c'")
+            String e2 = ""
+            TRY { must(r, tx1->savepoint("c")) }
+            RECOVER (ORMapping::SavepointError e) { e2 := e->message() }
+            r->expectString("c again, though discarded", e2, "a savepoint named 'c' already exists in this transaction")
+            String e3 = ""
+            TRY { must(r, tx1->savepoint("a")) }
+            RECOVER (ORMapping::SavepointError e) { e3 := e->message() }
+            r->expectString("a again", e3, "a savepoint named 'a' already exists in this transaction")
+            {
+                ORMapping::Transaction tx2 := CREATE ORMapping::Transaction(s, m)
+                must(r, tx2->begin())
+                String e4 = ""
+                TRY { must(r, tx2->rollback("a")) }
+                RECOVER (ORMapping::SavepointError e) { e4 := e->message() }
+                r->expectString("level 2 to level 1's a", e4, "savepoint 'a' is on level 1; this is level 2")
+                must(r, tx2->commit())
+            }
+            must(r, tx1->rollback())
+            r->expectString("rollback(): the latest, b", rows->seen(bob, tx1), "a1")
+            r->expectBool("the transaction carried on", tx1->isActive(), TRUE)
+            must(r, tx1->commit())
+        }
+        r->expectString("db: a1", rows->name(m, bobId), "a1")
+
+        r->beginSection("R3 CLEANUP: a PANIC caught at an outer level undoes the inner level whole")
+        {
+            ORMapping::Transaction tx1 := CREATE ORMapping::Transaction(s, m)
+            must(r, tx1->begin())
+            must(r, bob->setName(tx1, "kept"))
+            TRY {
+                ORMapping::Transaction tx2 := CREATE ORMapping::Transaction(s, m)
+                must(r, tx2->begin())
+                must(r, ann->setName(tx2, "lost-before-savepoint"))
+                must(r, tx2->savepoint("p"))
+                must(r, bob->setName(tx2, "lost-after-savepoint"))
+                PANIC MathError("boom")
+            }
+            RECOVER (MathError e) {
+                r->expectInt("back at level 1", s->level(), 1)
+                r->expectInt("the lock at depth 1", m->brokerFor("t")->transactionDepth(), 1)
+                r->expectString("level 1's work kept", rows->seen(bob, tx1), "kept")
+                r->expectString("level 2's work before its savepoint undone too", rows->seen(ann, tx1), "Ann-A")
+            }
+            String e5 = ""
+            TRY { must(r, tx1->savepoint("p")) }
+            RECOVER (ORMapping::SavepointError e) { e5 := e->message() }
+            r->expectString("the undone level's name stays used", e5, "a savepoint named 'p' already exists in this transaction")
+            must(r, tx1->commit())
+        }
+        r->expectString("db: kept", rows->name(m, bobId), "kept")
+        r->expectString("db: Ann-A", rows->name(m, annId), "Ann-A")
+
+        r->beginSection("R3 CLEANUP: a PANIC escaping every level writes nothing")
+        TRY {
+            ORMapping::Transaction tx1 := CREATE ORMapping::Transaction(s, m)
+            must(r, tx1->begin())
+            must(r, bob->setName(tx1, "never"))
+            must(r, tx1->savepoint("q"))
+            ORMapping::Transaction tx2 := CREATE ORMapping::Transaction(s, m)
+            must(r, tx2->begin())
+            must(r, ann->setName(tx2, "never"))
+            must(r, tx2->savepoint("r"))
+            PANIC MathError("boom")
+        }
+        RECOVER (MathError e) {
+            r->expectInt("level 0", s->level(), 0)
+            r->expectInt("the lock released", m->brokerFor("t")->transactionDepth(), 0)
+        }
+        r->expectString("db: bob unchanged", rows->name(m, bobId), "kept")
+        r->expectString("db: ann unchanged", rows->name(m, annId), "Ann-A")
+
+        r->beginSection("R3 CLEANUP: a forgotten commit discards the level")
+        {
+            ORMapping::Transaction tx1 := CREATE ORMapping::Transaction(s, m)
+            must(r, tx1->begin())
+            must(r, bob->setName(tx1, "forgotten"))
+            must(r, tx1->savepoint("s"))
+        }
+        r->expectString("db: unchanged", rows->name(m, bobId), "kept")
+        r->expectInt("the lock released", m->brokerFor("t")->transactionDepth(), 0)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            r->expectString("the Session sees the database's value again", rows->seen(bob, tx), "kept")
+            must(r, tx->commit())
+        }
+
+        r->beginSection("R3 rollback: an added object discarded before any flush")
+        TestPerson dee := CREATE TestPerson()
+        must(r, dee->setName("Dee"))
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            must(r, tx->begin())
+            must(r, tx->savepoint())
+            must(r, tx->add(dee))
+            must(r, tx->rollback())
+            r->expectString("gone from the Session", rows->seen(dee, tx), "<this TestPerson was discarded>")
+            r->expectBool("not local", dee->isLocal(s), FALSE)
+            must(r, tx->commit())
+        }
+        r->expectInt("never inserted", rows->count(m), 2)
+    }
+}

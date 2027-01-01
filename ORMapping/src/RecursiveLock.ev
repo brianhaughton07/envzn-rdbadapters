@@ -1,0 +1,85 @@
+// RecursiveLock.ev — a lock its holder may take again (ormapping-design.md §5.4).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// The current thread's id, from the approved one-function C shim (native/orm_thread.c).
+///
+/// pthread_threadid_np on macOS, gettid on Linux; never 0 for a live thread.
+///
+/// Fails:   never.
+FOREIGN BIND orm_thread_id() RETURNS uint64
+
+/// An owner and a depth over the kernel's Lock. `owner` is read by threads that do not
+/// hold the lock, so it is atomic; `depth` is touched only by the holder. 0 means nobody.
+/// The ORBroker's transaction levels are its depth: a level-1 `begin()` acquires, and the
+/// nested levels re-enter.
+CLASS RecursiveLock {
+    // The kernel lock, held from the holder's first `acquire()` to its last `release()`.
+    PRIVATE Lock inner
+    // The holder's thread id; 0 when nobody holds it. Read by any thread.
+    PRIVATE AtomicUint64 owner
+    // How many times the holder has acquired it; touched only by the holder.
+    PRIVATE int32 depth
+
+    /// Creates a lock nobody holds.
+    INIT() {
+        .inner := CREATE Lock()
+        .owner := CREATE AtomicUint64(0)
+        .depth = 0
+    }
+
+    /// Takes the lock, waiting while another thread holds it, or takes it again.
+    ///
+    /// The holder's re-entry adds one to the depth and does not wait; each acquire() needs its
+    /// own release().
+    ///
+    /// Fails:   never.
+    MODIFY METHOD acquire() {
+        uint64 me = currentThread()
+        IF .owner->load() == me THEN {
+            .depth = .depth + 1
+            RETURN
+        }
+        .inner->acquire()
+        .owner->store(me)
+        .depth = 1
+    }
+
+    /// Gives back one level of the lock; the last level unlocks it.
+    ///
+    /// Expects: this thread holds the lock.
+    /// Fails:   PANIC LockError when this thread does not hold the lock.
+    MODIFY METHOD release() {
+        IF .owner->load() != currentThread() THEN {
+            PANIC LockError("RecursiveLock: release() by a thread that does not hold it")
+        }
+        .depth = .depth - 1
+        IF .depth == 0 THEN {
+            .owner->store(0)
+            .inner->release()
+        }
+    }
+
+    /// Whether the calling thread holds the lock.
+    ///
+    /// Fails:   never.
+    METHOD isHeldByCurrentThread() RETURNS boolean { RETURN (.owner->load() == currentThread()) }
+
+    /// Returns the holder's depth; 0 when nobody holds the lock.
+    ///
+    /// Meaningful to the holder; another thread may read a stale value.
+    ///
+    /// Fails:   never.
+    METHOD heldDepth() RETURNS int32 { RETURN (.depth) }
+
+    /// Returns the calling thread's id.
+    PRIVATE METHOD currentThread() RETURNS uint64 {
+        uint64 me = 0
+        UNSAFE { me = FOREIGN::orm_thread_id() }
+        RETURN (me)
+    }
+}

@@ -1,0 +1,28 @@
+// Defs.ev — the reference model's .def texts (ormapping-design.md §1.1), for the tests.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+NAMESPACE Defs {
+    METHOD location() RETURNS String {
+        RETURN ("CLASS Location\nREQUIRED ATTRIBUTE string[8] code             // an airport code, or \"ENROUTE\"\nATTRIBUTE string[128] name\nUNIQUE INDEX code\n")
+    }
+    METHOD aircraft() RETURNS String {
+        RETURN ("CLASS Aircraft\nREQUIRED ATTRIBUTE string[16] tailnumber\nATTRIBUTE string[64] make\nATTRIBUTE string[64] model\nATTRIBUTE boolean fueled\nRELATIONSHIP ONE Crew crew\nRELATIONSHIP ONE Location location            // where it is now\nUNIQUE INDEX tailnumber\n")
+    }
+    METHOD crew() RETURNS String {
+        RETURN ("CLASS Crew\nATTRIBUTE text pilots                         // names\nATTRIBUTE text attendants                     // names\nRELATIONSHIP ONE Location location\n")
+    }
+    METHOD flightLeg() RETURNS String {
+        RETURN ("CLASS FlightLeg\nMANDATORY RELATIONSHIP ONE Location origin\nMANDATORY RELATIONSHIP ONE Location destination\nRELATIONSHIP ONE Aircraft aircraft            // held on the leg\nATTRIBUTE date departure\nATTRIBUTE date wheelsUp\nATTRIBUTE date wheelsDown\nATTRIBUTE date arrival\nINDEX departure\n")
+    }
+    METHOD flight() RETURNS String {
+        RETURN ("CLASS Flight\nREQUIRED ATTRIBUTE string[16] number\nMANDATORY RELATIONSHIP MANY FlightLeg legs [PROPAGATE-DELETE]      // one or more\nMANDATORY RELATIONSHIP ONE FlightPlan primaryPlan [PROPAGATE-DELETE]\nRELATIONSHIP ONE FlightPlan alternatePlan [PROPAGATE-DELETE]\n")
+    }
+    METHOD flightPlan() RETURNS String {
+        RETURN ("CLASS FlightPlan\nREQUIRED ATTRIBUTE text document\n")
+    }
+}

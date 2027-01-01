@@ -1,0 +1,202 @@
+// TransactionTests.ev — R3: a transaction's writes, conflicts, deletes and misuse.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS TransactionTests {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        Probe p := CREATE Probe()
+        Rows rows := CREATE Rows()
+        ORMapping::ORMapper m := CREATE ORMapping::ORMapper()
+        r->expectStatusSuccess("register", m->register("t", ":memory:"))
+        r->expectStatusSuccess("table", TestPersonMap.createTable(m->brokerFor("t")))
+        ORMapping::Session s := CREATE ORMapping::Session(m, "t")
+        r->expectStatusSuccess("open", s->open())
+
+        r->beginSection("R3 Transaction: outside a Session")
+        ORMapping::ObjectIdentity someId := rows->seed(m, "Someone", 1)
+        TestPerson someone := CREATE TestPerson(someId)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            r->expectString("before begin()", rows->seen(someone, tx), "<unable to access TestPerson outside of a Session>")
+            r->expectBool("not active", tx->isActive(), FALSE)
+            r->expectInt("level 0", tx->level(), 0)
+        }
+
+        r->beginSection("R3 Transaction: a new object, inserted at commit")
+        TestPerson ann := CREATE TestPerson()
+        r->expectStatusSuccess("transient setName", ann->setName("Ann"))
+        r->expectStatusSuccess("transient setAge", ann->setAge(30))
+        ORMapping::ObjectIdentity annKey = CREATE ORMapping::ObjectIdentity()
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            r->expectBool("active", tx->isActive(), TRUE)
+            r->expectInt("level 1", tx->level(), 1)
+            r->expectInt("the broker's lock is held at depth 1", m->brokerFor("t")->transactionDepth(), 1)
+            r->expectStatusSuccess("add(ann)", tx->add(ann))
+            r->expectBool("no longer transient", ann->isTransient(), FALSE)
+            r->expectBool("holds a session-local key", ann->identity()->isSessionLocal(), TRUE)
+            r->expectBool("local to the Session", ann->isLocal(s), TRUE)
+            r->expectString("read through the transaction", rows->seen(ann, tx), "Ann")
+            String why = ""
+            IF ann->name() THEN { } ELSE { why := $ERR_MESSAGE }
+            r->expectString("transient access now refused", why, "TestPerson is not transient: pass a transaction")
+            r->expectString("adding it twice", p->messageOf(tx->add(ann)), "TestPerson is not transient: only a transient object can be added")
+            r->expectInt("nothing written before the commit", rows->count(m), 1)
+            r->expectStatusSuccess("commit", tx->commit())
+            r->expectInt("lock released", m->brokerFor("t")->transactionDepth(), 0)
+            r->expectBool("spent", tx->isActive(), FALSE)
+        }
+        r->expectInt("one row inserted", rows->count(m), 2)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            annKey = tx->resolve(ann->identity())
+            r->expectBool("the local key resolves to a minted identity", annKey->isMinted(), TRUE)
+            r->expectString("still readable by its local key", rows->seen(ann, tx), "Ann")
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+        r->expectString("the row's name", rows->name(m, annKey), "Ann")
+        r->expectInt("the row's age", rows->age(m, annKey), 30)
+        r->expectInt("inserted at version 1", rows->version(m, annKey), 1)
+        r->expectInt("UUIDv7: version nibble 7", NumericUtilities.toInt64(NumericUtilities.truncateToUint64((annKey.oid RSHIFT 76) BAND 15)), 7)
+
+        r->beginSection("R3 Transaction: load and update, only the dirty column")
+        ORMapping::Session s2 := CREATE ORMapping::Session(m, "t")
+        r->expectStatusSuccess("a second Session", s2->open())
+        TestPerson annAgain := CREATE TestPerson(annKey)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            r->expectString("loaded from the database", rows->seen(annAgain, tx), "Ann")
+            r->expectStatusSuccess("setAge", annAgain->setAge(tx, 31))
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+        r->expectInt("age written", rows->age(m, annKey), 31)
+        r->expectString("name untouched", rows->name(m, annKey), "Ann")
+        r->expectInt("version 2", rows->version(m, annKey), 2)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s2, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            r->expectStatusSuccess("commit with nothing dirty", tx->commit())
+        }
+        r->expectInt("no write, still version 2", rows->version(m, annKey), 2)
+
+        r->beginSection("R3 Transaction: a version conflict")
+        // s holds ann at version 1 (from its own insert); s2 has since written version 2.
+        ORMapping::ObjectIdentity bystanderId := rows->seed(m, "Bystander", 5)
+        TestPerson bystander := CREATE TestPerson(bystanderId)
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            r->expectStatusSuccess("change the bystander", bystander->setName(tx, "Changed"))
+            r->expectStatusSuccess("change the stale ann", annAgain->setName(tx, "Stale"))
+            STATUS c = tx->commit()
+            r->expectStatusFailure("commit refuses", c)
+            r->expectString("naming the conflict", p->messageOf(c), ("version conflict: TestPerson $1 was changed by someone else")->format(annKey->toString()))
+            r->expectBool("the transaction is over", tx->isActive(), FALSE)
+            r->expectInt("its lock released", m->brokerFor("t")->transactionDepth(), 0)
+        }
+        r->expectString("ann unchanged in the database", rows->name(m, annKey), "Ann")
+        r->expectString("the bystander's change rolled back with it", rows->name(m, bystanderId), "Bystander")
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            r->expectString("ann reloads at the current version", rows->seen(annAgain, tx), "Ann")
+            r->expectStatusSuccess("so a retry", annAgain->setName(tx, "Ann R."))
+            r->expectStatusSuccess("succeeds", tx->commit())
+        }
+        r->expectString("written", rows->name(m, annKey), "Ann R.")
+        r->expectInt("version 3", rows->version(m, annKey), 3)
+
+        r->beginSection("R3 Transaction: delete")
+        TestPerson carl := CREATE TestPerson()
+        r->expectStatusSuccess("name him", carl->setName("Carl"))
+        ORMapping::ObjectIdentity carlKey = CREATE ORMapping::ObjectIdentity()
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            r->expectStatusSuccess("add", tx->add(carl))
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            carlKey = tx->resolve(carl->identity())
+            r->expectStatusSuccess("remove(carl)", tx->remove(carl))
+            r->expectString("reading him now", rows->seen(carl, tx), "<TestPerson was deleted in this Session>")
+            r->expectString("still in the database until the commit", rows->name(m, carlKey), "Carl")
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+        r->expectString("deleted", rows->name(m, carlKey), "<none>")
+        r->expectBool("and gone from the Cache", carl->isLocal(s), FALSE)
+        TestPerson dora := CREATE TestPerson()
+        {
+            ORMapping::Transaction tx := CREATE ORMapping::Transaction(s, m)
+            r->expectStatusSuccess("begin", tx->begin())
+            r->expectString("removing a transient object", p->messageOf(tx->remove(dora)), "TestPerson is transient: it has no row to delete")
+            r->expectStatusSuccess("commit", tx->commit())
+        }
+
+        r->beginSection("R3 Transaction: misuse")
+        {
+            ORMapping::Transaction tx1 := CREATE ORMapping::Transaction(s, m)
+            r->expectStatusSuccess("begin", tx1->begin())
+            r->expectString("begin() twice", p->messageOf(tx1->begin()), "MISUSE: this transaction has already begun")
+            {
+                ORMapping::Transaction tx2 := CREATE ORMapping::Transaction(s, m)
+                r->expectStatusSuccess("a nested begin", tx2->begin())
+                r->expectInt("level 2", tx2->level(), 2)
+                r->expectInt("the lock at depth 2", m->brokerFor("t")->transactionDepth(), 2)
+                r->expectString("ending level 1 first", p->messageOf(tx1->commit()), "level 2 is still open")
+                r->expectStatusSuccess("tx2 commit", tx2->commit())
+                r->expectInt("the lock back at depth 1", m->brokerFor("t")->transactionDepth(), 1)
+            }
+            r->expectStatusSuccess("tx1 commit", tx1->commit())
+            r->expectString("a second commit", p->messageOf(tx1->commit()), "MISUSE: this transaction has ended")
+            r->expectString("a rollback after it", p->messageOf(tx1->rollback()), "MISUSE: this transaction has ended")
+        }
+        {
+            ORMapping::Transaction never := CREATE ORMapping::Transaction(s, m)
+            r->expectString("commit() before begin()", p->messageOf(never->commit()), "MISUSE: this transaction never began")
+        }
+        r->expectInt("no lock left behind", m->brokerFor("t")->transactionDepth(), 0)
+
+        r->beginSection("R3 Transaction: two tasks, one broker, a Session each")
+        int64 before = rows->count(m)
+        CONCURRENT {
+            PARALLEL {
+                ORMapping::Session mine := CREATE ORMapping::Session(m, "t")
+                IF mine->open() IS FAILURE THEN { printline("task 1: open failed") }
+                FOR (int32 i = 0; i < 100; i++) {
+                    TestPerson x := CREATE TestPerson()
+                    IF x->setName("task1") IS FAILURE THEN { printline("task 1: name failed") }
+                    ORMapping::Transaction tx := CREATE ORMapping::Transaction(mine, m)
+                    IF tx->begin() IS FAILURE THEN { printline("task 1: begin failed") }
+                    IF tx->add(x) IS FAILURE THEN { printline("task 1: add failed") }
+                    IF tx->commit() IS FAILURE THEN { printline("task 1: commit failed") }
+                }
+            }
+            PARALLEL {
+                ORMapping::Session mine := CREATE ORMapping::Session(m, "t")
+                IF mine->open() IS FAILURE THEN { printline("task 2: open failed") }
+                FOR (int32 i = 0; i < 100; i++) {
+                    TestPerson x := CREATE TestPerson()
+                    IF x->setName("task2") IS FAILURE THEN { printline("task 2: name failed") }
+                    ORMapping::Transaction tx := CREATE ORMapping::Transaction(mine, m)
+                    IF tx->begin() IS FAILURE THEN { printline("task 2: begin failed") }
+                    IF tx->add(x) IS FAILURE THEN { printline("task 2: add failed") }
+                    IF tx->commit() IS FAILURE THEN { printline("task 2: commit failed") }
+                }
+            }
+        }
+        r->expectInt("200 rows, none lost", rows->count(m) - before, 200)
+        r->expectInt("100 from each", p->count(m->brokerFor("t"), "SELECT count(*) FROM person WHERE name = 'task1'"), 100)
+    }
+}

@@ -1,0 +1,66 @@
+// Probe.ev — reads the database past ORMapping, for the tests' assertions.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS Probe {
+    INIT() { }
+
+    METHOD messageOf(STATUS s) RETURNS String {
+        String text = ""
+        MATCH s {
+            WHEN SUCCESS: { text = "" }
+            WHEN PARTIAL_SUCCESS(m): { text := m }
+            WHEN FAILURE(m): { text := m }
+        }
+        RETURN (text)
+    }
+
+    /// The first column of the first row of `sql`, as an int64; -1 if there is none or it
+    /// fails. Holds the broker's lock for the statement, as `prepare()` requires.
+    METHOD count(MUTABLE REFERENCE ORMapping::ORBroker b, REFERENCE String sql) RETURNS int64 {
+        int64 n = -1
+        b->acquire()
+        SQLite::Statement q := CREATE SQLite::Statement()
+        boolean ok = FALSE
+        IF b->prepare(sql) THEN {
+            q := $RETURNED
+            ok = TRUE
+        }
+        IF ok THEN {
+            boolean more = FALSE
+            IF q->step() THEN { more = $RETURNED }
+            IF more THEN {
+                SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+                IF row->getInt64(0) THEN { n = $RETURNED }
+            }
+        }
+        b->release()
+        RETURN (n)
+    }
+
+    /// The first column of the first row of `sql` as text; "" if there is none.
+    METHOD text(MUTABLE REFERENCE ORMapping::ORBroker b, REFERENCE String sql) RETURNS String {
+        String t = ""
+        b->acquire()
+        SQLite::Statement q := CREATE SQLite::Statement()
+        boolean ok = FALSE
+        IF b->prepare(sql) THEN {
+            q := $RETURNED
+            ok = TRUE
+        }
+        IF ok THEN {
+            boolean more = FALSE
+            IF q->step() THEN { more = $RETURNED }
+            IF more THEN {
+                SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+                IF row->getText(0)->toString() THEN { t := $RETURNED }
+            }
+        }
+        b->release()
+        RETURN (t)
+    }
+}

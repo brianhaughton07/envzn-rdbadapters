@@ -1,0 +1,457 @@
+// Transaction.ev — one level of a Session's transaction (ormapping-design.md §5.4, §3.7).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// Owned on the stack: `CREATE Transaction(session, mapper)`, then `begin()`. Each level is
+/// its own Transaction; the Session's level stack is in its Cache, which every Transaction
+/// on the Session links to.
+/// - `begin()` opens a level. Level 1 takes the broker's lock and runs BEGIN; every level sets
+///   a SQL savepoint at its start. A nested `begin()` first writes the dirty Reps.
+/// - `savepoint(label)` writes the dirty Reps, then sets a savepoint.
+/// - `rollback(label)` returns to that savepoint (with no label, the level's latest, else its
+///   start); the level stays open. Only `commit()` ends a level.
+/// - `commit()` at level 1 writes the dirty Reps (minting identities for new ones) and
+///   COMMITs; a version conflict rolls the whole transaction back and is the FAILURE.
+/// - A level left without `commit()`, by a PANIC or not, is undone whole by CLEANUP.
+/// WORKAROUND gh #514: the broker is looked up through `mapper`; once lending a SHARED field
+/// works, it comes from the Session and the INIT becomes `Transaction(session)`.
+CLASS Transaction {
+    // The Session's Cache: its Reps and its level stack, shared by every level's Transaction.
+    PRIVATE SHARED MUTABLE REFERENCE Cache cache
+    // The Session's broker, whose lock the transaction holds from level 1's `begin()`.
+    PRIVATE SHARED MUTABLE REFERENCE ORBroker broker
+    // The level this Transaction opened; 0 until `begin()` succeeds this far.
+    PRIVATE int32 myLevel
+    // Whether `commit()` or CLEANUP has ended the level.
+    PRIVATE boolean ended
+
+    /// Creates a Transaction on `s`, not yet begun; `m` is where the Session's broker is
+    /// looked up (WORKAROUND gh #514).
+    ///
+    /// The Session need not be open yet: `begin()` checks.
+    INIT(MUTABLE REFERENCE Session s, MUTABLE REFERENCE ORMapper m) {
+        .cache =@ s->lendCache()
+        .broker =@ m->brokerFor(s->brokerName())
+        .myLevel = 0
+        .ended = FALSE
+    }
+
+    /// Opens this Transaction's level, one deeper than the Session's open level.
+    ///
+    /// Takes the broker's lock, waiting while another task's transaction holds it. A nested
+    /// `begin()` first writes the dirty Reps; level 1 runs BEGIN. Every level then sets a SQL
+    /// savepoint at its start. Every later call on this Transaction must come from the same
+    /// thread, and a nested Transaction must end before the one it nests in.
+    ///
+    /// Expects: the Session is not used from another thread.
+    /// Fails:   STATUS FAILURE ("MISUSE: this transaction has already begun") on a second
+    ///          `begin()`, even after `commit()`; ("the Session is not open"); the nested
+    ///          flush's FAILURE (see `commit()`) or BEGIN's sqlite3 message, with no level
+    ///          opened and the lock given back; the SAVEPOINT's sqlite3 message, with the level
+    ///          left open and the lock held, for `commit()` or CLEANUP to end.
+    MODIFY METHOD begin() RETURNS STATUS {
+        IF .myLevel != 0 THEN { RETURN (FAILURE("MISUSE: this transaction has already begun")) }
+        IF NOT .cache->isOpen() THEN { RETURN (FAILURE("the Session is not open")) }
+        .broker->acquire()
+        IF .cache->level() > 0 THEN {
+            STATUS flushed = flush()
+            IF flushed IS FAILURE THEN {
+                .broker->release()
+                RETURN (flushed)
+            }
+        }
+        String name := .cache->pushLevel()
+        .myLevel = .cache->level()
+        IF .myLevel == 1 THEN {
+            STATUS opened = .broker->exec("BEGIN")
+            IF opened IS FAILURE THEN {
+                String s := .cache->abandonLevel()
+                .broker->release()
+                .myLevel = 0
+                RETURN (opened)
+            }
+        }
+        RETURN (.broker->exec(("SAVEPOINT $1")->format(name)))
+    }
+
+    /// Writes the dirty Reps, then sets an unlabelled savepoint on this level.
+    ///
+    /// `rollback()` with no label returns to the latest one.
+    ///
+    /// Fails:   as `savepoint(label)`, less the SavepointError.
+    MODIFY METHOD savepoint() RETURNS STATUS { RETURN (savepoint("")) }
+
+    /// Writes the dirty Reps, then sets a savepoint named `label` on this level.
+    ///
+    /// The name is unique for the whole transaction (a reused name PANICs), even after a
+    /// rollback discarded the savepoint that used it.
+    ///
+    /// Expects: called on the thread that began this Transaction.
+    /// Fails:   STATUS FAILURE when the Transaction is not the open level ("MISUSE: this
+    ///          transaction never began", "MISUSE: this transaction has ended", "level <n>
+    ///          is still open"); the flush's FAILURE (see `commit()`), with the Reps written
+    ///          before it kept and no savepoint set; the SAVEPOINT's sqlite3 message, with the
+    ///          marker recorded anyway; PANIC SavepointError when `label` was already used in
+    ///          this transaction.
+    MODIFY METHOD savepoint(REFERENCE String label) RETURNS STATUS {
+        IF usable() IS FAILURE THEN { RETURN (usable()) }
+        STATUS flushed = flush()
+        IF flushed IS FAILURE THEN { RETURN (flushed) }
+        String name := .cache->pushSavepoint(label)
+        RETURN (.broker->exec(("SAVEPOINT $1")->format(name)))
+    }
+
+    /// Undoes the work since this level's latest savepoint, or its start when it has none.
+    ///
+    /// The level stays open.
+    ///
+    /// Fails:   as `rollback(label)`, less the SavepointError.
+    MODIFY METHOD rollback() RETURNS STATUS { RETURN (rollback("")) }
+
+    /// Undoes the work since the savepoint named `label` on this level.
+    ///
+    /// The level stays open, and so does that savepoint; later ones are discarded. The Reps
+    /// changed, added or removed since it are dropped from the Session, and reload when next
+    /// used.
+    ///
+    /// Expects: called on the thread that began this Transaction.
+    /// Fails:   STATUS FAILURE when the Transaction is not the open level (as `savepoint()`);
+    ///          the ROLLBACK TO's sqlite3 message, with the Reps already dropped; PANIC
+    ///          SavepointError for an unknown name, a discarded one, or another level's.
+    MODIFY METHOD rollback(REFERENCE String label) RETURNS STATUS {
+        IF usable() IS FAILURE THEN { RETURN (usable()) }
+        String target := .cache->rollbackTo(label)
+        RETURN (.broker->exec(("ROLLBACK TO $1")->format(target)))
+    }
+
+    /// Ends this level with its work kept, and gives back its hold on the broker's lock.
+    ///
+    /// At level 1 it writes the dirty Reps, minting identities for new ones, then COMMITs. A
+    /// nested level's work is not written here: it joins the enclosing level, and is written
+    /// at that level's next flush. The level is ended whatever the outcome, so CLEANUP then
+    /// does nothing.
+    ///
+    /// Expects: called on the thread that began this Transaction.
+    /// Fails:   STATUS FAILURE when the Transaction is not the open level (as `savepoint()`),
+    ///          with nothing ended. At level 1, the flush's FAILURE ("version conflict: <type>
+    ///          <identity> was changed by someone else" for an UPDATE or DELETE that changed no
+    ///          row; a Rep's `validate()` or bind FAILURE; sqlite3's message for a statement
+    ///          that failed to prepare or run; "could not re-key a new object"; "could not bind
+    ///          a junction row") or the COMMIT's sqlite3 message (a deferred foreign key): the
+    ///          whole transaction is then rolled back and every Rep changed in it dropped.
+    ///          Nested, the RELEASE's sqlite3 message.
+    MODIFY METHOD commit() RETURNS STATUS {
+        IF usable() IS FAILURE THEN { RETURN (usable()) }
+        .ended = TRUE
+        IF .myLevel == 1 THEN {
+            STATUS flushed = flush()
+            IF flushed IS FAILURE THEN {
+                .cache->abandonAll()
+                IF .broker->exec("ROLLBACK") IS FAILURE THEN { }   // the FAILURE reported is the flush's
+                .broker->release()
+                RETURN (flushed)
+            }
+            // A COMMIT can fail too (a deferred foreign key, checked only now), and sqlite3 then
+            // leaves the transaction open: roll it back like a failed flush.
+            STATUS committed = .broker->exec("COMMIT")
+            IF committed IS FAILURE THEN {
+                .cache->abandonAll()
+                IF .broker->exec("ROLLBACK") IS FAILURE THEN { }   // the FAILURE reported is the COMMIT's
+                .broker->release()
+                RETURN (committed)
+            }
+            String start := .cache->commitLevel()
+            .broker->release()
+            RETURN (committed)
+        }
+        String start := .cache->commitLevel()
+        STATUS released = .broker->exec(("RELEASE $1")->format(start))
+        .broker->release()
+        RETURN (released)
+    }
+
+    /// Whether this Transaction has begun and not ended; TRUE while a nested level is open too.
+    ///
+    /// Fails:   never.
+    METHOD isActive() RETURNS boolean { RETURN ((.myLevel > 0) AND (NOT .ended)) }
+
+    /// Returns this transaction's level: 0 before `begin()`, and kept after it ends.
+    ///
+    /// Fails:   never.
+    METHOD level() RETURNS int32 { RETURN (.myLevel) }
+
+    // ── for entities: generated code, and `add` / `remove` ──
+
+    /// Returns a session-local key mapped to the identity its insert minted; any other key as
+    /// is.
+    ///
+    /// A key not yet inserted is returned unchanged. Works on a Transaction that is not active.
+    ///
+    /// Fails:   never.
+    METHOD resolve(ObjectIdentity id) RETURNS ObjectIdentity { RETURN (.cache->resolve(id)) }
+
+    /// Whether the Rep of `id` is in this transaction's Session.
+    ///
+    /// Works on a Transaction that is not active.
+    ///
+    /// Fails:   never.
+    METHOD holds(ObjectIdentity id) RETURNS boolean { RETURN (.cache->holds(id)) }
+
+    /// Lends the Rep of `id` to read, or (`forWrite`) to change.
+    ///
+    /// Generated code loads the Rep first. A lend for writing is recorded, so a rollback past
+    /// this point drops the Rep. It need not be the innermost level's Transaction.
+    ///
+    /// Fails:   STATUS FAILURE ("unable to access an object outside of a Session") when not active;
+    ///          ("no such identity") when the Rep isn't loaded; ("<type> was deleted in this
+    ///          Session") when it is marked for deletion.
+    MODIFY METHOD lend(ObjectIdentity id, boolean forWrite) RETURNS (MUTABLE REFERENCE ManagedRep value | STATUS status) {
+        IF NOT isActive() THEN {
+            status = FAILURE("unable to access an object outside of a Session")
+            RETURN (status)
+        }
+        IF .cache->lend(id, forWrite) THEN {
+            value =@ $RETURNED
+            RETURN (value)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE) }
+        RETURN (status)
+    }
+
+    /// Lends the Rep of `id` as an R, to read, or (`forWrite`) to change.
+    ///
+    /// The one place a Rep is narrowed from the Session's ManagedRep to its own class.
+    /// Generated code loads the Rep first.
+    ///
+    /// Fails:   STATUS FAILURE ("unable to access an object outside of a Session") when not active;
+    ///          ("no such identity") when the Rep isn't loaded; ("<type> was deleted in this
+    ///          Session"); ("that identity names a <type>") when `id` names a row of another
+    ///          class, the write lend already recorded.
+    TEMPLATE: GIVEN TYPE R IS ManagedRep:
+    MODIFY METHOD lendAs[R](ObjectIdentity id, boolean forWrite) RETURNS (MUTABLE REFERENCE R value | STATUS status) {
+        IF NOT isActive() THEN {
+            status = FAILURE("unable to access an object outside of a Session")
+            RETURN (status)
+        }
+        IF .cache->lend(id, forWrite) THEN {
+            MUTABLE REFERENCE ManagedRep r =@ $RETURNED
+            WHEN r IS R {
+                value =@ r
+                RETURN (value)
+            }
+            ELSE { status = FAILURE(("that identity names a $1")->format(r->typeName())) }
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE) }
+        RETURN (status)
+    }
+
+    /// Returns a Statement compiled from `sql`, for a generated load or find.
+    ///
+    /// The transaction holds the broker's lock, which `ORBroker.prepare()` requires.
+    ///
+    /// Expects: called on the thread that began this Transaction.
+    /// Fails:   STATUS FAILURE ("unable to access an object outside of a Session") when not active;
+    ///          ("MISUSE: prepare() needs the broker's lock; acquire() it first") from another
+    ///          thread; sqlite3's message for SQL that fails to compile.
+    MODIFY METHOD prepare(REFERENCE String sql) RETURNS (SQLite::Statement stmt | STATUS status) {
+        IF NOT isActive() THEN {
+            status = FAILURE("unable to access an object outside of a Session")
+            RETURN (status)
+        }
+        IF .broker->prepare(sql) THEN {
+            stmt := $RETURNED
+            RETURN (stmt)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE) }
+        RETURN (status)
+    }
+
+    /// Takes the Rep a generated load just read into the Session.
+    ///
+    /// Fails:   STATUS FAILURE ("unable to access an object outside of a Session") when not active;
+    ///          ("only a loaded row can be adopted") when its identity is not minted;
+    ///          ("identity already present") when the Session already holds that row, and `r`
+    ///          is then dropped.
+    MODIFY METHOD adopt(ManagedRep r) RETURNS STATUS {
+        IF NOT isActive() THEN { RETURN (FAILURE("unable to access an object outside of a Session")) }
+        RETURN (.cache->adopt(r))
+    }
+
+    /// Makes a transient entity managed: its Rep moves into the Session, under a session-local
+    /// key until the flush inserts it and mints its identity.
+    ///
+    /// The entity keeps that key as its identity afterwards; `resolve()` maps it.
+    ///
+    /// Fails:   STATUS FAILURE ("unable to access an object outside of a Session") when not active,
+    ///          with `e` untouched; the entity's `release()` FAILURE ("<type> is not transient:
+    ///          only a transient object can be added").
+    MODIFY METHOD add(MUTABLE REFERENCE ManagedEntity e) RETURNS STATUS {
+        IF NOT isActive() THEN { RETURN (FAILURE("unable to access an object outside of a Session")) }
+        ObjectIdentity key := .cache->allocateLocalKey()
+        IF e->release(key) THEN {
+            ManagedRep rep := $RETURNED
+            RETURN (.cache->addNew(rep, key))
+        }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+    }
+
+    /// Marks the row `id` for deletion at the next flush; its Rep must be loaded.
+    ///
+    /// For a generated `delete(tx)`, which removes an aggregate's interior and then its root
+    /// (an entity can't pass itself, E1085). Calls no `willDelete()` hook.
+    ///
+    /// Fails:   STATUS FAILURE ("unable to access an object outside of a Session") when not active;
+    ///          ("that object is not loaded in this Session").
+    MODIFY METHOD removeIdentity(ObjectIdentity id) RETURNS STATUS {
+        IF NOT isActive() THEN { RETURN (FAILURE("unable to access an object outside of a Session")) }
+        IF NOT .cache->holds(id) THEN { RETURN (FAILURE("that object is not loaded in this Session")) }
+        RETURN (.cache->markRemoved(id))
+    }
+
+    /// Marks the entity's row for deletion at the next flush. Its Rep must be loaded.
+    ///
+    /// Calls the entity's `willDelete()` first.
+    ///
+    /// Fails:   STATUS FAILURE ("unable to access an object outside of a Session") when not active;
+    ///          ("<type> is transient: it has no row to delete"); ("<type> is not loaded in
+    ///          this Session").
+    MODIFY METHOD remove(REFERENCE ManagedEntity e) RETURNS STATUS {
+        IF NOT isActive() THEN { RETURN (FAILURE("unable to access an object outside of a Session")) }
+        IF e->isTransient() THEN { RETURN (FAILURE(("$1 is transient: it has no row to delete")->format(e->typeName()))) }
+        IF NOT .cache->holds(e->identity()) THEN { RETURN (FAILURE(("$1 is not loaded in this Session")->format(e->typeName()))) }
+        e->willDelete()
+        RETURN (.cache->markRemoved(e->identity()))
+    }
+
+    // ── internals ──
+
+    /// Returns SUCCESS when this Transaction is the Session's open level, else the FAILURE
+    /// that says why.
+    PRIVATE METHOD usable() RETURNS STATUS {
+        IF .myLevel == 0 THEN { RETURN (FAILURE("MISUSE: this transaction never began")) }
+        IF .ended THEN { RETURN (FAILURE("MISUSE: this transaction has ended")) }
+        IF .cache->level() != .myLevel THEN {
+            RETURN (FAILURE(("level $1 is still open")->format(.cache->level())))
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Writes every pending Rep, in two passes. First every new Rep gets its minted identity
+    /// and is re-keyed, so the aliases are complete. Then each pending Rep is validated, has
+    /// its links to new objects rewritten, and is written: INSERT a new one, UPDATE a dirty
+    /// one, DELETE a removed one, then any junction rows. Foreign keys are deferred, so the
+    /// order of the rows doesn't matter. An UPDATE or DELETE that changes no row is a
+    /// version conflict.
+    PRIVATE MODIFY METHOD flush() RETURNS STATUS {
+        uint128[] pending = .cache->pending()
+        uint128[] toWrite = CREATE(0)
+        boolean[] isNew = CREATE(0)
+        FOR (int64 i = 0; i < pending.length; i++) {
+            ObjectIdentity key := CREATE ObjectIdentity(pending[i])
+            boolean fresh = FALSE
+            ObjectIdentity minted := CREATE ObjectIdentity()
+            IF .cache->lendForFlush(key) THEN {
+                MUTABLE REFERENCE ManagedRep r =@ $RETURNED
+                IF r->isNew() THEN {
+                    minted := OIDFactory.generateOID()
+                    r->assignIdentity(minted)
+                    fresh = TRUE
+                }
+            }
+            IF fresh THEN {
+                IF .cache->rekey(key, minted) IS FAILURE THEN { RETURN (FAILURE("could not re-key a new object")) }
+                toWrite[toWrite.length] = minted.oid
+            }
+            ELSE { toWrite[toWrite.length] = key.oid }
+            isNew[isNew.length] = fresh
+        }
+        AliasMap aliases := .cache->aliases()
+        FOR (int64 i = 0; i < toWrite.length; i++) {
+            ObjectIdentity key := CREATE ObjectIdentity(toWrite[i])
+            STATUS written = writeOne(key, isNew[i], aliases)
+            IF written IS FAILURE THEN { RETURN (written) }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Writes the pending Rep under `key`: INSERT when `inserting`, else DELETE or UPDATE, then
+    /// its junction rows; a deleted Rep then leaves the Session.
+    PRIVATE MODIFY METHOD writeOne(ObjectIdentity key, boolean inserting, REFERENCE AliasMap aliases) RETURNS STATUS {
+        boolean deleted = FALSE
+        IF .cache->lendForFlush(key) THEN {
+            MUTABLE REFERENCE ManagedRep r =@ $RETURNED
+            String sql = ""
+            IF r->isRemoved() THEN {
+                sql := r->deleteSql()
+                deleted = TRUE
+            }
+            ELSE {
+                STATUS valid = r->validate()
+                IF valid IS FAILURE THEN { RETURN (valid) }
+                r->resolveLinks(aliases)
+                IF inserting THEN {
+                    r->becomeInserted()
+                    sql := r->insertSql()
+                }
+                ELSE { sql := r->updateSql() }
+            }
+            SQLite::Statement q := CREATE SQLite::Statement()
+            IF .broker->prepare(sql) THEN { q := $RETURNED }
+            ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+            STATUS bound = SUCCESS
+            IF inserting THEN { bound = r->bindInsert(q) }
+            ELSE {
+                IF deleted THEN { bound = r->bindDelete(q) }
+                ELSE { bound = r->bindUpdate(q) }
+            }
+            IF bound IS FAILURE THEN { RETURN (bound) }
+            int32 rows = 0
+            IF q->execute() THEN { rows = $RETURNED }
+            ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+            IF (rows == 0) AND (NOT inserting) THEN { RETURN (conflict(r->typeName(), key)) }
+            IF NOT deleted THEN {
+                FOR (int32 x = 0; x < r->extraCount(); x++) {
+                    SQLite::Statement e := CREATE SQLite::Statement()
+                    IF .broker->prepare(r->extraSql(x)) THEN { e := $RETURNED }
+                    ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+                    IF r->bindExtra(x, e) IS FAILURE THEN { RETURN (FAILURE("could not bind a junction row")) }
+                    IF e->execute() THEN { } ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+                }
+                IF inserting THEN { r->clean() }
+                ELSE { r->becomeUpdated() }
+            }
+        }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        IF deleted THEN { .cache->drop(key) }
+        RETURN (SUCCESS)
+    }
+
+    /// Returns the version-conflict FAILURE for the row `key` of type `typeName`.
+    PRIVATE METHOD conflict(REFERENCE String typeName, ObjectIdentity key) RETURNS STATUS {
+        RETURN (FAILURE(("version conflict: $1 $2 was changed by someone else")->format(typeName, key->toString())))
+    }
+
+    /// Undoes a level left without `commit()`, by a PANIC or not, and gives back the lock.
+    ///
+    /// Level 1 runs ROLLBACK; a nested level ROLLBACK TO and RELEASE of its start. A failed
+    /// statement is printed, not raised. It undoes the Session's innermost open level, which
+    /// is this one only when nested Transactions end in reverse order.
+    CLEANUP {
+        IF (.myLevel > 0) AND (NOT .ended) THEN {
+            .ended = TRUE
+            String start := .cache->abandonLevel()
+            IF .myLevel == 1 THEN {
+                IF .broker->exec("ROLLBACK") IS FAILURE THEN { printline("ORMapping: CLEANUP's ROLLBACK failed") }
+            }
+            ELSE {
+                IF .broker->exec(("ROLLBACK TO $1")->format(start)) IS FAILURE THEN { printline("ORMapping: CLEANUP's ROLLBACK TO failed") }
+                IF .broker->exec(("RELEASE $1")->format(start)) IS FAILURE THEN { printline("ORMapping: CLEANUP's RELEASE failed") }
+            }
+            .broker->release()
+        }
+    }
+}

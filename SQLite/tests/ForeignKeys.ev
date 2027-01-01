@@ -1,0 +1,198 @@
+// ForeignKeys.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLiteTest
+
+// V2 — foreign keys are enforced. sqlite3 leaves them off on every new
+// connection, so `connect` turns them on: a REFERENCES clause is checked on
+// insert, update and delete, and its ON DELETE / ON UPDATE actions run.
+// `setForeignKeys(FALSE)` turns them off, and `foreignKeys()` reads the switch.
+// sqlite3 ignores the switch inside a transaction, so the module refuses it.
+CLASS ForeignKeys {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("V2 foreign keys: on from connect()")
+        SQLite::Database db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        r->expectString("foreignKeys() before connect() is refused", keysWhy(db), "database is not connected")
+        r->expectString("setForeignKeys() before connect() is refused", messageOf(db->setForeignKeys(TRUE)), "database is not connected")
+        r->expectStatusSuccess("connect()", db->connect())
+        r->expectString("connect() turns them on", keys(db), "on")
+        r->expectInt("sqlite3 agrees", count(db, "PRAGMA foreign_keys"), 1)
+        r->expectBool("the schema", runs(db, "CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE pets (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES owners(id), name TEXT); CREATE TABLE tags (pet INTEGER REFERENCES pets(id) ON DELETE CASCADE ON UPDATE CASCADE, label TEXT); CREATE TABLE vets (id INTEGER PRIMARY KEY, pet INTEGER REFERENCES pets(id) ON DELETE SET NULL); INSERT INTO owners VALUES (1, 'ann'), (2, 'bo')"), TRUE)
+
+        r->beginSection("V2 foreign keys: a child needs its parent")
+        r->expectBool("a pet of owner 1", runs(db, "INSERT INTO pets VALUES (10, 1, 'rex')"), TRUE)
+        r->expectString("a pet of owner 99 is refused", failure(db, "INSERT INTO pets VALUES (11, 99, 'ghost')"), "FOREIGN KEY constraint failed")
+        r->expectInt("and was not inserted", count(db, "SELECT count(*) FROM pets WHERE id = 11"), 0)
+        r->expectBool("a NULL owner is no reference, and is allowed", runs(db, "INSERT INTO pets VALUES (12, NULL, 'stray')"), TRUE)
+        r->expectString("moving a pet to owner 99 is refused", failure(db, "UPDATE pets SET owner = 99 WHERE id = 10"), "FOREIGN KEY constraint failed")
+        r->expectInt("and rex still belongs to ann", count(db, "SELECT owner FROM pets WHERE id = 10"), 1)
+        r->expectBool("moving it to owner 2 is fine", runs(db, "UPDATE pets SET owner = 2 WHERE id = 10"), TRUE)
+        SQLite::Statement add := CREATE SQLite::Statement()
+        IF db->prepare(text("INSERT INTO pets VALUES (?1, ?2, 'bound')")) THEN { add := $= }
+        r->expectStatusSuccess("bindInt64(1, 13)", add->bindInt64(1, 13))
+        r->expectStatusSuccess("bindInt64(2, 42)", add->bindInt64(2, 42))
+        r->expectString("a prepared insert is checked too", executeWhy(add), "FOREIGN KEY constraint failed")
+        r->expectStatusSuccess("reset()", add->reset())
+        r->expectStatusSuccess("bindInt64(2, 1)", add->bindInt64(2, 1))
+        r->expectString("and runs once the parent exists", executeWhy(add), "")
+
+        r->beginSection("V2 foreign keys: a parent with children")
+        r->expectString("deleting an owner with a pet is refused", failure(db, "DELETE FROM owners WHERE id = 2"), "FOREIGN KEY constraint failed")
+        r->expectInt("bo is still there", count(db, "SELECT count(*) FROM owners WHERE id = 2"), 1)
+        r->expectString("renumbering a parent with children is refused", failure(db, "UPDATE owners SET id = 3 WHERE id = 2"), "FOREIGN KEY constraint failed")
+        r->expectString("dropping a parent table with children is refused", failure(db, "DROP TABLE owners"), "FOREIGN KEY constraint failed")
+        r->expectInt("the table survives", count(db, "SELECT count(*) FROM owners"), 2)
+        r->expectBool("an owner with no pets can go", runs(db, "INSERT INTO owners VALUES (5, 'cy'); DELETE FROM owners WHERE id = 5"), TRUE)
+
+        r->beginSection("V2 foreign keys: ON DELETE and ON UPDATE actions")
+        r->expectBool("two tags and a vet for rex", runs(db, "INSERT INTO tags VALUES (10, 'good'), (10, 'loud'), (12, 'shy'); INSERT INTO vets VALUES (1, 10)"), TRUE)
+        r->expectString("a tag for a missing pet is refused", failure(db, "INSERT INTO tags VALUES (77, 'none')"), "FOREIGN KEY constraint failed")
+        r->expectBool("renumber rex", runs(db, "UPDATE pets SET id = 20 WHERE id = 10"), FALSE)
+        r->expectInt("the vet's reference blocked it (no ON UPDATE action)", count(db, "SELECT count(*) FROM pets WHERE id = 10"), 1)
+        r->expectBool("renumber the stray, which has no vet", runs(db, "UPDATE pets SET id = 22 WHERE id = 12"), TRUE)
+        r->expectInt("ON UPDATE CASCADE moved its tag", count(db, "SELECT count(*) FROM tags WHERE pet = 22"), 1)
+        r->expectInt("and left none behind", count(db, "SELECT count(*) FROM tags WHERE pet = 12"), 0)
+        r->expectBool("delete rex", runs(db, "DELETE FROM pets WHERE id = 10"), TRUE)
+        r->expectInt("ON DELETE CASCADE removed its two tags", count(db, "SELECT count(*) FROM tags WHERE pet = 10"), 0)
+        r->expectInt("the stray's tag is untouched", count(db, "SELECT count(*) FROM tags"), 1)
+        r->expectInt("ON DELETE SET NULL kept the vet", count(db, "SELECT count(*) FROM vets"), 1)
+        r->expectInt("with no pet", count(db, "SELECT count(*) FROM vets WHERE pet IS NULL"), 1)
+
+        r->beginSection("V2 foreign keys: a composite key")
+        r->expectBool("a two-column parent and child", runs(db, "CREATE TABLE rooms (building TEXT, num INTEGER, PRIMARY KEY (building, num)); CREATE TABLE bookings (building TEXT, num INTEGER, who TEXT, FOREIGN KEY (building, num) REFERENCES rooms (building, num)); INSERT INTO rooms VALUES ('A', 1), ('B', 1)"), TRUE)
+        r->expectBool("A-1 is a room", runs(db, "INSERT INTO bookings VALUES ('A', 1, 'ann')"), TRUE)
+        r->expectString("A-2 is not, though A and 2 each appear", failure(db, "INSERT INTO bookings VALUES ('A', 2, 'bo')"), "FOREIGN KEY constraint failed")
+
+        r->beginSection("V2 foreign keys: deferred to COMMIT")
+        r->expectBool("a deferred reference", runs(db, "CREATE TABLE orders (id INTEGER PRIMARY KEY); CREATE TABLE lines (id INTEGER PRIMARY KEY, ord INTEGER REFERENCES orders(id) DEFERRABLE INITIALLY DEFERRED)"), TRUE)
+        r->expectStatusSuccess("beginTransaction()", db->beginTransaction())
+        r->expectBool("a line before its order is allowed for now", runs(db, "INSERT INTO lines VALUES (1, 100)"), TRUE)
+        r->expectString("but COMMIT is refused", messageOf(db->commitTransaction()), "FOREIGN KEY constraint failed")
+        r->expectBool("and the transaction stays open", db->inTransaction(), TRUE)
+        r->expectBool("add the order", runs(db, "INSERT INTO orders VALUES (100)"), TRUE)
+        r->expectStatusSuccess("now COMMIT succeeds", db->commitTransaction())
+        r->expectInt("both rows are kept", count(db, "SELECT count(*) FROM lines JOIN orders ON lines.ord = orders.id"), 1)
+        r->expectStatusSuccess("beginTransaction()", db->beginTransaction())
+        r->expectBool("another orphan line", runs(db, "INSERT INTO lines VALUES (2, 200)"), TRUE)
+        r->expectString("COMMIT is refused", messageOf(db->commitTransaction()), "FOREIGN KEY constraint failed")
+        r->expectStatusSuccess("rollbackTransaction() undoes it", db->rollbackTransaction())
+        r->expectInt("the orphan is gone", count(db, "SELECT count(*) FROM lines"), 1)
+
+        r->beginSection("V2 foreign keys: the switch")
+        r->expectStatusSuccess("beginTransaction()", db->beginTransaction())
+        r->expectString("setForeignKeys() inside a transaction is refused", messageOf(db->setForeignKeys(FALSE)), "foreign keys cannot be switched inside a transaction")
+        r->expectString("and they stay on", keys(db), "on")
+        r->expectStatusSuccess("rollbackTransaction()", db->rollbackTransaction())
+        r->expectStatusSuccess("setForeignKeys(FALSE)", db->setForeignKeys(FALSE))
+        r->expectString("foreignKeys() reads off", keys(db), "off")
+        r->expectBool("an orphan is now accepted", runs(db, "INSERT INTO pets VALUES (30, 99, 'orphan')"), TRUE)
+        r->expectBool("and so is deleting a parent with children", runs(db, "DELETE FROM rooms WHERE building = 'A'"), TRUE)
+        r->expectInt("no action ran: the booking is still there", count(db, "SELECT count(*) FROM bookings"), 1)
+        r->expectInt("foreign_key_check finds the two broken rows", count(db, "SELECT count(*) FROM pragma_foreign_key_check"), 2)
+        r->expectStatusSuccess("setForeignKeys(TRUE)", db->setForeignKeys(TRUE))
+        r->expectString("foreignKeys() reads on", keys(db), "on")
+        r->expectInt("turning them on does not check old rows", count(db, "SELECT count(*) FROM pets WHERE id = 30"), 1)
+        r->expectString("but new rows are checked again", failure(db, "INSERT INTO pets VALUES (31, 99, 'orphan')"), "FOREIGN KEY constraint failed")
+        r->expectStatusSuccess("setForeignKeys(TRUE) twice is fine", db->setForeignKeys(TRUE))
+        r->expectStatusSuccess("close()", db->close())
+        r->expectString("foreignKeys() after close() is refused", keysWhy(db), "database is not connected")
+        r->expectString("setForeignKeys() after close() is refused", messageOf(db->setForeignKeys(TRUE)), "database is not connected")
+
+        r->beginSection("V2 foreign keys: every connection, on its own")
+        String file = "/tmp/envzn_sqlite_foreign_keys.db"
+        SQLite::Database first := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE_CREATE)
+        r->expectStatusSuccess("connect() a file", first->connect())
+        r->expectBool("a fresh schema", runs(first, "DROP TABLE IF EXISTS kid; DROP TABLE IF EXISTS mom; CREATE TABLE mom (id INTEGER PRIMARY KEY); CREATE TABLE kid (mom INTEGER REFERENCES mom(id))"), TRUE)
+        SQLite::Database second := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE)
+        r->expectStatusSuccess("connect() it again", second->connect())
+        r->expectString("the second connection is on too", keys(second), "on")
+        r->expectStatusSuccess("turn the first off", first->setForeignKeys(FALSE))
+        r->expectString("the second is unchanged", keys(second), "on")
+        r->expectString("so the second refuses an orphan", failure(second, "INSERT INTO kid VALUES (5)"), "FOREIGN KEY constraint failed")
+        r->expectBool("while the first accepts it", runs(first, "INSERT INTO kid VALUES (5)"), TRUE)
+        r->expectStatusSuccess("close() the first", first->close())
+        r->expectStatusSuccess("close() the second", second->close())
+        SQLite::Database third := CREATE SQLite::Database(file INTO SQLite::DBString, SQLite::DatabaseMode.READ_WRITE)
+        r->expectStatusSuccess("reopen", third->connect())
+        r->expectString("the switch is not stored in the file: on again", keys(third), "on")
+        r->expectBool("drop the tables", runs(third, "DROP TABLE kid; DROP TABLE mom"), TRUE)
+        r->expectStatusSuccess("close() the reopened file", third->close())
+    }
+
+    /// "on" or "off" from foreignKeys(), or its failure's message.
+    METHOD keys(REFERENCE SQLite::Database db) RETURNS String {
+        String s = ""
+        IF db->foreignKeys() THEN {
+            boolean on = $=
+            IF on THEN { s = "on" }
+            ELSE { s = "off" }
+        }
+        ELSE { s := $ERR_MESSAGE }
+        RETURN (s)
+    }
+
+    /// foreignKeys()'s failure message, "" if it succeeded.
+    METHOD keysWhy(REFERENCE SQLite::Database db) RETURNS String {
+        String why = ""
+        IF db->foreignKeys() THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    /// The message exec(sql) fails with, "" if it succeeds.
+    METHOD failure(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS String {
+        String why = ""
+        IF db->exec(text(sql)) THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    /// The message execute() fails with, "" if it succeeds.
+    METHOD executeWhy(MUTABLE REFERENCE SQLite::Statement stmt) RETURNS String {
+        String why = ""
+        IF stmt->execute() THEN { }
+        ELSE { why := $ERR_MESSAGE }
+        RETURN (why)
+    }
+
+    /// The message a STATUS carries: "" for SUCCESS.
+    METHOD messageOf(STATUS s) RETURNS String {
+        String text = ""
+        MATCH s {
+            WHEN SUCCESS: { text = "" }
+            WHEN PARTIAL_SUCCESS(m): { text := m }
+            WHEN FAILURE(m): { text := m }
+        }
+        RETURN (text)
+    }
+
+    METHOD text(REFERENCE String s) RETURNS SQLite::DBString {
+        SQLite::DBString d := s INTO SQLite::DBString
+        RETURN (d)
+    }
+
+    METHOD runs(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS boolean {
+        boolean ok = FALSE
+        IF db->exec(text(sql)) THEN { ok = TRUE }
+        RETURN (ok)
+    }
+
+    /// The first column of the first row of `sql` as an int64, -1 if there is none.
+    METHOD count(MUTABLE REFERENCE SQLite::Database db, REFERENCE String sql) RETURNS int64 {
+        int64 n = -1
+        SQLite::Statement q := CREATE SQLite::Statement()
+        IF db->prepare(text(sql)) THEN { q := $= }
+        boolean more = FALSE
+        IF q->step() THEN { more = $= }
+        IF more THEN {
+            SQLite::SqlRow row := CREATE SQLite::SqlRow(q)
+            IF row->getInt64(0) THEN { n = $= }
+        }
+        RETURN (n)
+    }
+}

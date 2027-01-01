@@ -1,0 +1,114 @@
+// GoldenTests.ev — G4: ORGenerator's output for the reference model, compared byte for byte with the
+// verified copy in tests/Golden/expected/ (the code ORMapping's tests compile and pass on).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS GoldenTests {
+    INIT() { }
+
+    // The repository root: this binary is <root>/ORGenerator/tests/Golden/build/ORGenerator.
+    METHOD root() RETURNS Path {
+        String self = ""
+        IF System->programPath() THEN { self := $RETURNED }
+        Path p := CREATE Path(self)
+        Path r := p->parent()->parent()->parent()->parent()->parent()
+        RETURN (r)
+    }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        Path repo := root()
+        Path defs := repo->join("ORMapping")->join("tests")->join("definitions")
+        Path expected := repo->join("ORGenerator")->join("tests")->join("Golden")->join("expected")
+
+        r->beginSection("G4 golden: the reference model, file by file")
+        String[] files := Generator.defFiles(defs)
+        r->expectInt("seven .def files", files.length, 7)
+        Diagnostics d := CREATE Diagnostics()
+        DefParser parser := CREATE DefParser()
+        Model m := CREATE Model()
+        FOR (int64 i = 0; i < files.length; i++) {
+            Path f := defs->join(files[i])
+            IF m->add(parser->parse(files[i], f->readText(), d)) IS FAILURE THEN { }
+        }
+        r->expectInt("they parse and validate", d->count(), 0)
+        int32 compared = 0
+        FOR (int64 i = 0; i < m->size(); i++) {
+            REFERENCE ClassDef c =@ m->at(i)
+            compare(r, expected, ("$1Rep.ev")->format(c.name), Emitter.rep(c, "ORMappingTest"))
+            compare(r, expected, ("$1Map.ev")->format(c.name), Emitter.map(c, "ORMappingTest"))
+            compare(r, expected, ("$1Entity.ev")->format(c.name), Emitter.entity(c, "ORMappingTest"))
+            compare(r, expected, ("$1.ev")->format(c.name), Emitter.defaultClass(c, "ORMappingTest"))
+            compared = compared + 4
+        }
+        r->expectInt("28 files compared", compared, 28)
+
+        r->beginSection("G4 a run over a module folder")
+        Path work := repo->join("ORGenerator")->join("tests")->join("Golden")->join("build")->join("run")
+        reset(work)
+        IF work->makeDir() IS FAILURE THEN { r->fail("setup", "makeDir") }
+        IF work->join("definitions")->makeDir() IS FAILURE THEN { r->fail("setup", "makeDir definitions") }
+        IF work->join("Shop.json")->writeText("{ \"name\": \"Shop\", \"version\": \"0.0.0\" }\n") IS FAILURE THEN { r->fail("setup", "manifest") }
+        IF work->join("definitions")->join("Item.def")->writeText("CLASS Item\nREQUIRED ATTRIBUTE string name\n") IS FAILURE THEN { r->fail("setup", "def") }
+        r->expectStatusSuccess("ORGenerator <folder>", Generator.run(work->toString()))
+        Path out := work->join("src-generated")
+        r->expectBool("ItemRep.ev", out->join("ItemRep.ev")->exists(), TRUE)
+        r->expectBool("ItemMap.ev", out->join("ItemMap.ev")->exists(), TRUE)
+        r->expectBool("ItemEntity.ev", out->join("ItemEntity.ev")->exists(), TRUE)
+        r->expectBool("the default Item.ev", out->join("Item.ev")->exists(), TRUE)
+        String head := out->join("ItemRep.ev")->readText()
+        boolean named = FALSE
+        IF head->find("MODULE Shop\n") THEN { named = TRUE }
+        r->expectBool("the module named from Shop.json", named, TRUE)
+        boolean stamped = FALSE
+        IF head->find("for ORMapping 0.0.0") THEN { stamped = TRUE }
+        r->expectBool("stamped with the ORMapping version", stamped, TRUE)
+        IF work->join("src")->makeDir() IS FAILURE THEN { r->fail("setup", "makeDir src") }
+        IF work->join("src")->join("Item.ev")->writeText("// hand-written\n") IS FAILURE THEN { r->fail("setup", "own Item.ev") }
+        r->expectStatusSuccess("a re-run", Generator.run(work->toString()))
+        r->expectBool("a hand-written src/Item.ev: the default is removed", out->join("Item.ev")->exists(), FALSE)
+        r->expectBool("and the rest still written", out->join("ItemEntity.ev")->exists(), TRUE)
+        IF work->join("definitions")->join("Item.def")->writeText("CLASS Item\nATTRIBUTE strng name\n") IS FAILURE THEN { r->fail("setup", "bad def") }
+        IF out->join("ItemRep.ev")->remove() IS FAILURE THEN { r->fail("setup", "remove") }
+        r->expectStatusFailure("a .def with an error", Generator.run(work->toString()))
+        r->expectBool("writes nothing", out->join("ItemRep.ev")->exists(), FALSE)
+        r->expectStatusFailure("a folder without definitions/", Generator.run(work->join("src")->toString()))
+        reset(work)
+    }
+
+    METHOD compare(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE Path expected, REFERENCE String name, REFERENCE String actual) {
+        Path file := expected->join(name)
+        IF NOT file->exists() THEN {
+            r->fail(name, "no expected file")
+            RETURN
+        }
+        String want := file->readText()
+        IF want->equals(actual) THEN { r->pass(name) }
+        ELSE { r->fail(name, "differs from tests/Golden/expected/") }
+    }
+
+    // Removes the scratch folder's files (it holds at most two levels).
+    METHOD reset(REFERENCE Path dir) {
+        IF NOT dir->exists() THEN { RETURN }
+        IF dir->listFiles() THEN {
+            Array[Path] found := $RETURNED
+            FOR (int64 i = 0; i < found->size(); i++) {
+                MUTABLE REFERENCE Path p =@ found[i]
+                IF p->isDirectory() THEN {
+                    IF p->listFiles() THEN {
+                        Array[Path] inner := $RETURNED
+                        FOR (int64 k = 0; k < inner->size(); k++) {
+                            MUTABLE REFERENCE Path q =@ inner[k]
+                            IF q->remove() IS FAILURE THEN { }
+                        }
+                    }
+                }
+                IF p->remove() IS FAILURE THEN { }
+            }
+        }
+        IF dir->remove() IS FAILURE THEN { }
+    }
+}

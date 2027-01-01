@@ -1,0 +1,58 @@
+// RecursiveLockTests.ev — R1: the re-entrant lock over orm_thread_id().
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS RecursiveLockTests {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("R1 RecursiveLock: one thread")
+        ORMapping::RecursiveLock lock := CREATE ORMapping::RecursiveLock()
+        r->expectInt("fresh: depth 0", lock->heldDepth(), 0)
+        r->expectBool("fresh: not held by me", lock->isHeldByCurrentThread(), FALSE)
+        lock->acquire()
+        r->expectInt("acquire: depth 1", lock->heldDepth(), 1)
+        r->expectBool("acquire: held by me", lock->isHeldByCurrentThread(), TRUE)
+        lock->acquire()
+        lock->acquire()
+        r->expectInt("re-entered twice: depth 3, no deadlock", lock->heldDepth(), 3)
+        lock->release()
+        r->expectInt("release: depth 2", lock->heldDepth(), 2)
+        r->expectBool("still held by me at depth 2", lock->isHeldByCurrentThread(), TRUE)
+        lock->release()
+        lock->release()
+        r->expectInt("released fully: depth 0", lock->heldDepth(), 0)
+        r->expectBool("released fully: not held by me", lock->isHeldByCurrentThread(), FALSE)
+        lock->acquire()
+        r->expectInt("acquired again after a full release", lock->heldDepth(), 1)
+        lock->release()
+
+        r->beginSection("R1 RecursiveLock: misuse PANICs")
+        String why = ""
+        TRY { lock->release() }
+        RECOVER (ORMapping::LockError e) { why := e->message() }
+        r->expectString("release when not held", why, "RecursiveLock: release() by a thread that does not hold it")
+        r->expectInt("the failed release changed nothing", lock->heldDepth(), 0)
+
+        r->beginSection("R1 RecursiveLock: a holder re-enters through nested methods")
+        LockedCounter one := CREATE LockedCounter()
+        one->outer()
+        r->expectInt("one nested increment", one->value(), 1)
+        r->expectInt("reached depth 3", one->maxDepth(), 3)
+
+        r->beginSection("R1 RecursiveLock: four tasks")
+        LockedCounter shared := CREATE LockedCounter()
+        CONCURRENT {
+            PARALLEL { FOR (int32 i = 0; i < 20000; i++) { shared->outer() } }
+            PARALLEL { FOR (int32 i = 0; i < 20000; i++) { shared->outer() } }
+            PARALLEL { FOR (int32 i = 0; i < 20000; i++) { shared->outer() } }
+            PARALLEL { FOR (int32 i = 0; i < 20000; i++) { shared->outer() } }
+        }
+        r->expectInt("80,000 nested increments, none lost", shared->value(), 80000)
+        r->expectInt("each re-entered to depth 3", shared->maxDepth(), 3)
+    }
+}

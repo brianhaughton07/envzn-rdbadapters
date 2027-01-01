@@ -1,0 +1,84 @@
+// ObjectIdentityTests.ev — R1: the identity value.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMappingTest
+
+CLASS ObjectIdentityTests {
+    INIT() { }
+
+    METHOD run(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("R1 ObjectIdentity: null")
+        ORMapping::ObjectIdentity none := CREATE ORMapping::ObjectIdentity()
+        r->expectBool("the default is null", none->isNull(), TRUE)
+        ORMapping::ObjectIdentity zero := CREATE ORMapping::ObjectIdentity(0)
+        r->expectBool("all zeros is null", zero->isNull(), TRUE)
+        ORMapping::ObjectIdentity five := CREATE ORMapping::ObjectIdentity(5)
+        r->expectBool("non-zero is not null", five->isNull(), FALSE)
+        r->expectBool("the value is in oid", five.oid == 5, TRUE)
+        uint128 one = 1
+        ORMapping::ObjectIdentity top := CREATE ORMapping::ObjectIdentity(one LSHIFT 127)
+        r->expectBool("only the top bit set is not null", top->isNull(), FALSE)
+
+        r->beginSection("R1 ObjectIdentity: equality and order")
+        ORMapping::ObjectIdentity fiveAgain := CREATE ORMapping::ObjectIdentity(5)
+        ORMapping::ObjectIdentity six := CREATE ORMapping::ObjectIdentity(6)
+        r->expectBool("equal values are equal", five->equals(fiveAgain), TRUE)
+        r->expectBool("different values are not", five->equals(six), FALSE)
+        r->expectBool("null equals null", none->equals(zero), TRUE)
+        r->expectBool("5 < 6", five->isLessThan(six), TRUE)
+        r->expectBool("not 6 < 5", six->isLessThan(five), FALSE)
+        r->expectBool("not 5 < 5", five->isLessThan(fiveAgain), FALSE)
+        ORMapping::ObjectIdentity high := CREATE ORMapping::ObjectIdentity(one LSHIFT 100)
+        r->expectBool("the high bits order first: 5 < 2^100", five->isLessThan(high), TRUE)
+        r->expectBool("not 2^100 < 5", high->isLessThan(five), FALSE)
+        r->expectBool("2^100 < 2^127", high->isLessThan(top), TRUE)
+        r->expectBool("null orders before everything", none->isLessThan(five), TRUE)
+
+        r->beginSection("R1 ObjectIdentity: hash and clone")
+        r->expectBool("equal values hash alike", five->hash() == fiveAgain->hash(), TRUE)
+        r->expectBool("5 and 6 hash apart", five->hash() == six->hash(), FALSE)
+        ORMapping::ObjectIdentity shifted := CREATE ORMapping::ObjectIdentity(one LSHIFT 64)
+        ORMapping::ObjectIdentity low := CREATE ORMapping::ObjectIdentity(one)
+        r->expectBool("the hash sees the high half: 2^64 and 1 are not both hashed from the low half alone", shifted->hash() == 0, FALSE)
+        ORMapping::ObjectIdentity copy := five->clone()
+        r->expectBool("a clone is equal", copy->equals(five), TRUE)
+        ORMapping::ObjectIdentity assigned = five
+        r->expectBool("plain assignment copies the value", assigned->equals(five), TRUE)
+
+        r->beginSection("R1 ObjectIdentity: text")
+        r->expectString("null as text", none->toString(), "00000000-0000-0000-0000-000000000000")
+        uint128 hi = 81985529216486895          // 0x0123456789abcdef
+        uint128 lo = 18364758544493064720       // 0xfedcba9876543210
+        ORMapping::ObjectIdentity mixed := CREATE ORMapping::ObjectIdentity((hi LSHIFT 64) BOR lo)
+        r->expectString("canonical 8-4-4-4-12 lowercase hex", mixed->toString(), "01234567-89ab-cdef-fedc-ba9876543210")
+        r->expectString("5 as text", five->toString(), "00000000-0000-0000-0000-000000000005")
+
+        r->beginSection("R1 ObjectIdentity: timestamp")
+        uint128 ms = 1700000000123
+        ORMapping::ObjectIdentity stamped := CREATE ORMapping::ObjectIdentity((ms LSHIFT 80) BOR 77)
+        r->expectInt("the top 48 bits are the milliseconds", stamped->timestampMs(), 1700000000123)
+        r->expectInt("null's timestamp is 0", none->timestampMs(), 0)
+
+        r->beginSection("R3 ObjectIdentity: bytes and session-local keys")
+        binary[] bytes = mixed->toBytes()
+        r->expectInt("16 bytes", bytes.length, 16)
+        ORMapping::ObjectIdentity back := CREATE ORMapping::ObjectIdentity(bytes)
+        r->expectBool("round-trips", back->equals(mixed), TRUE)
+        r->expectString("most significant byte first", HexCodec.toHex(bytes[0]), "01")
+        r->expectString("least significant byte last", HexCodec.toHex(bytes[15]), "10")
+        binary[] short = CREATE(3)
+        ORMapping::ObjectIdentity fromShort := CREATE ORMapping::ObjectIdentity(short)
+        r->expectBool("fewer than 16 bytes gives null", fromShort->isNull(), TRUE)
+        r->expectBool("5 is session-local", five->isSessionLocal(), TRUE)
+        r->expectBool("5 is not minted", five->isMinted(), FALSE)
+        r->expectBool("null is not session-local", none->isSessionLocal(), FALSE)
+        r->expectBool("null is not minted", none->isMinted(), FALSE)
+        r->expectBool("2^64 is minted", shifted->isMinted(), TRUE)
+        r->expectBool("2^64 is not session-local", shifted->isSessionLocal(), FALSE)
+        ORMapping::ObjectIdentity real := ORMapping::OIDFactory.generateOID()
+        r->expectBool("a generated identity is minted", real->isMinted(), TRUE)
+    }
+}

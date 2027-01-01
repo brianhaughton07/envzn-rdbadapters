@@ -1,0 +1,40 @@
+// AttributeDef.ev — one `[REQUIRED] ATTRIBUTE <type>[\[len\]] <name>` line.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+CLASS AttributeDef IMPLEMENTS Cloneable {
+    // The attribute's name, as written.
+    String name
+    // The .def type, without any [len] (e.g. "string"); not checked until the Validator.
+    String typeName
+    // The [len] the type was given.
+    int32 length            // 0 when the line gives none
+    // Whether the line began REQUIRED.
+    boolean required
+    // The 1-based line in the .def file.
+    int32 line
+    // Where the name starts, 1-based.
+    int32 column            // the name's column
+    // The 1-based column where the type word starts.
+    int32 typeColumn
+
+    /// Creates an empty attribute: no name, no type, no length, not required, at 0:0.
+    INIT() {
+        .name = ""
+        .typeName = ""
+        .length = 0
+        .required = FALSE
+        .line = 0
+        .column = 0
+        .typeColumn = 0
+    }
+
+    /// Returns a deep copy, field by field.
+    ///
+    /// Fails:   never.
+    AUTO METHOD clone() { }
+}

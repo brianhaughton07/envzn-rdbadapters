@@ -1,0 +1,267 @@
+// SqlRow.ev — SqlRow, the View over a Statement's current row: typed column reads.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE SQLite
+
+FOREIGN BIND CONSTANT int32 SQLITE_MISUSE
+
+/// A View over a Statement's current row (DESIGN.md §3.4), the way StringView
+/// is a view over a String's storage: it holds a borrow of the Statement and
+/// copies nothing until a getter is called. While a SqlRow is in scope its
+/// Statement should not be stepped or reset: inside one module that is a
+/// compile error (E6087), but the lock does not yet reach across a module
+/// seam, so a SqlRow also records its Statement's cursor generation and a read
+/// after the cursor has moved is refused at runtime (FAILURE / EMPTY), never a
+/// stale value. Bound the row in its own block:
+///
+///     boolean more = FALSE
+///     IF stmt->step() THEN { more = $= }
+///     WHILE more DO {
+///         {
+///             SQLite::SqlRow row := CREATE SQLite::SqlRow(stmt)
+///             SQLite::DBString name := row->getText(0)
+///         }
+///         more = FALSE
+///         IF stmt->step() THEN { more = $= }
+///     }
+///
+/// Columns are 0-based, as sqlite3's are (parameters are 1-based). Text and
+/// blob getters return the bare type, EMPTY for SQL NULL (and for no such
+/// column); the primitive getters are pipe-XOR, FAILURE for NULL. Nothing PANICs.
+CLASS SqlRow IMPLEMENTS View {
+    // The Statement whose current row this views, borrowed for the view's life.
+    PRIVATE REFERENCE Statement source
+    // The Statement's cursor generation when this view was made.
+    PRIVATE int64 generation
+
+    /// Creates a view of `stmt`'s current row, as of now.
+    INIT(REFERENCE Statement stmt) {
+        .source =@ stmt
+        .generation = stmt->cursorGeneration()
+    }
+
+    /// Whether the Statement is still on the row this view was made on.
+    ///
+    /// Returns: FALSE once the Statement has stepped or reset past that row.
+    /// Fails:   never.
+    METHOD isCurrent() RETURNS boolean {
+        RETURN (.source->cursorGeneration() == .generation)
+    }
+
+    /// Returns the SQLITE_MISUSE FAILURE for a read after the Statement has moved on.
+    PRIVATE METHOD stale() RETURNS STATUS {
+        RETURN (FAILURE("the row is stale: its Statement has stepped or reset since the SqlRow was made", FOREIGN::SQLITE_MISUSE))
+    }
+
+    // View — a row's length is its column count.
+
+    /// Returns the number of columns, as the View length.
+    ///
+    /// Fails:   never.
+    METHOD length() RETURNS int64 { RETURN (.source->columnCount() INTO int64) }
+
+    /// Returns the number of columns; the same as length().
+    ///
+    /// Fails:   never.
+    METHOD size() RETURNS int64 { RETURN (.length()) }
+
+    /// Whether the row has no columns (a statement that returns no rows).
+    ///
+    /// Fails:   never.
+    METHOD isEmpty() RETURNS boolean { RETURN (.length() == 0) }
+
+    /// Returns the number of columns.
+    ///
+    /// Fails:   never.
+    METHOD columnCount() RETURNS int32 { RETURN (.source->columnCount()) }
+
+    /// Returns the name of column `index` (0-based); EMPTY if there is no such column.
+    ///
+    /// Fails:   never.
+    METHOD columnName(int32 index) RETURNS DBString { RETURN (.source->columnName(index)) }
+
+    /// Whether column `index` holds SQL NULL.
+    ///
+    /// Returns: TRUE also when there is no such column, no current row, or the row is stale.
+    /// Fails:   never.
+    METHOD isNull(int32 index) RETURNS boolean {
+        IF NOT .isCurrent() THEN { RETURN (TRUE) }
+        RETURN (.source->columnIsNull(index))
+    }
+
+    /// Whether the column named `name` holds SQL NULL; as isNull(index), TRUE for no such
+    /// column.
+    ///
+    /// Cost:    O(columns), for the name lookup.
+    /// Fails:   never.
+    METHOD isNull(REFERENCE DBString name) RETURNS boolean {
+        RETURN (.isNull(.source->columnIndex(name)))
+    }
+
+    /// Returns column `index` as text, copied out of sqlite3.
+    ///
+    /// A number column comes back in sqlite3's own text form (its coercion, not ours).
+    ///
+    /// Returns: EMPTY for SQL NULL, no such column, no current row, or a stale row.
+    /// Cost:    O(n) in the text's bytes.
+    /// Fails:   never.
+    METHOD getText(int32 index) RETURNS DBString {
+        DBString result := EMPTY
+        IF .isCurrent() THEN { result := .source->columnText(index) }
+        RETURN (result)
+    }
+
+    /// Returns the column named `name` as text; as getText(index), EMPTY for no such column.
+    ///
+    /// Cost:    O(columns + n).
+    /// Fails:   never.
+    METHOD getText(REFERENCE DBString name) RETURNS DBString {
+        RETURN (.getText(.source->columnIndex(name)))
+    }
+
+    /// Returns column `index`'s bytes, embedded NULs included, copied out of sqlite3.
+    ///
+    /// A value array has no absent state (I.J.i (j)), so SQL NULL, an empty blob, no such
+    /// column and a stale row all read as zero-length: `isNull` tells NULL from empty.
+    ///
+    /// Cost:    O(n) in the blob's bytes, plus a new allocation; readBlob reuses a buffer.
+    /// Fails:   never.
+    METHOD getBlob(int32 index) RETURNS binary[] {
+        binary[] result := EMPTY
+        IF .isCurrent() THEN { result := .source->columnBlob(index) }
+        RETURN (result)
+    }
+
+    /// Returns the bytes of the column named `name`; as getBlob(index), zero-length for no
+    /// such column.
+    ///
+    /// Cost:    O(columns + n).
+    /// Fails:   never.
+    METHOD getBlob(REFERENCE DBString name) RETURNS binary[] {
+        RETURN (.getBlob(.source->columnIndex(name)))
+    }
+
+    /// Copies column `index`'s bytes into the front of `into` and yields their count.
+    ///
+    /// `into[0 .. count - 1]` is the column. `into` grows when the column is longer than it
+    /// and is never cleared or shrunk, so bytes past `count` are left from earlier reads. One
+    /// buffer reused across rows therefore reads with one copy and no allocation: the fast
+    /// path for large blobs (about 6x faster than `getBlob` at 1 MB).
+    ///
+    /// Returns: the byte count; 0 for SQL NULL and for an empty blob (`isNull` tells them
+    ///          apart).
+    /// Cost:    O(n) in the blob's bytes.
+    /// Fails:   STATUS FAILURE for no such column (SQLITE_RANGE), no current row
+    ///          (SQLITE_MISUSE), or a stale row (SQLITE_MISUSE); `into` is then untouched.
+    METHOD readBlob(int32 index, MUTABLE REFERENCE binary[] into) RETURNS (int64 count | STATUS status) {
+        IF NOT .isCurrent() THEN {
+            status = .stale()
+            RETURN (status)
+        }
+        IF .source->columnBlobInto(index, into) THEN {
+            count = $=
+            RETURN (count)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Copies the bytes of the column named `name` into the front of `into`, as readBlob(index).
+    ///
+    /// Returns: the byte count; 0 for SQL NULL and for an empty blob.
+    /// Cost:    O(columns + n).
+    /// Fails:   STATUS FAILURE for no such column (SQLITE_RANGE), no current row
+    ///          (SQLITE_MISUSE), or a stale row (SQLITE_MISUSE); `into` is then untouched.
+    METHOD readBlob(REFERENCE DBString name, MUTABLE REFERENCE binary[] into) RETURNS (int64 count | STATUS status) {
+        IF NOT .isCurrent() THEN {
+            status = .stale()
+            RETURN (status)
+        }
+        IF .source->columnBlobInto(.source->columnIndex(name), into) THEN {
+            count = $=
+            RETURN (count)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Returns column `index` as an int64.
+    ///
+    /// A non-integer column is converted by sqlite3's own rules: a REAL truncates, and text
+    /// that does not begin with a number reads as 0. Check `isNull` first when NULL is
+    /// expected.
+    ///
+    /// Fails:   STATUS FAILURE for SQL NULL (SQLITE_MISMATCH), no such column (SQLITE_RANGE),
+    ///          no current row (SQLITE_MISUSE), or a stale row (SQLITE_MISUSE).
+    METHOD getInt64(int32 index) RETURNS (int64 value | STATUS status) {
+        IF NOT .isCurrent() THEN {
+            status = .stale()
+            RETURN (status)
+        }
+        IF .source->columnInt64(index) THEN {
+            value = $=
+            RETURN (value)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Returns the column named `name` as an int64, as getInt64(index).
+    ///
+    /// Cost:    O(columns), for the name lookup.
+    /// Fails:   STATUS FAILURE for SQL NULL (SQLITE_MISMATCH), no such column (SQLITE_RANGE),
+    ///          no current row (SQLITE_MISUSE), or a stale row (SQLITE_MISUSE).
+    METHOD getInt64(REFERENCE DBString name) RETURNS (int64 value | STATUS status) {
+        IF NOT .isCurrent() THEN {
+            status = .stale()
+            RETURN (status)
+        }
+        IF .source->columnInt64(.source->columnIndex(name)) THEN {
+            value = $=
+            RETURN (value)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Returns column `index` as a float64.
+    ///
+    /// A non-float column is converted by sqlite3's own rules: text that does not begin with
+    /// a number reads as 0.0. Check `isNull` first when NULL is expected.
+    ///
+    /// Fails:   STATUS FAILURE for SQL NULL (SQLITE_MISMATCH), no such column (SQLITE_RANGE),
+    ///          no current row (SQLITE_MISUSE), or a stale row (SQLITE_MISUSE).
+    METHOD getFloat64(int32 index) RETURNS (float64 value | STATUS status) {
+        IF NOT .isCurrent() THEN {
+            status = .stale()
+            RETURN (status)
+        }
+        IF .source->columnFloat64(index) THEN {
+            value = $=
+            RETURN (value)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+
+    /// Returns the column named `name` as a float64, as getFloat64(index).
+    ///
+    /// Cost:    O(columns), for the name lookup.
+    /// Fails:   STATUS FAILURE for SQL NULL (SQLITE_MISMATCH), no such column (SQLITE_RANGE),
+    ///          no current row (SQLITE_MISUSE), or a stale row (SQLITE_MISUSE).
+    METHOD getFloat64(REFERENCE DBString name) RETURNS (float64 value | STATUS status) {
+        IF NOT .isCurrent() THEN {
+            status = .stale()
+            RETURN (status)
+        }
+        IF .source->columnFloat64(.source->columnIndex(name)) THEN {
+            value = $=
+            RETURN (value)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE, $ERR_CODE) }
+        RETURN (status)
+    }
+}

@@ -1,0 +1,21 @@
+// BrokerNode.ev — one link of the ORMapper's chain.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// Owns one broker and the rest of the chain.
+CLASS BrokerNode {
+    // The broker this node owns; connected by `ORMapper.register()` before the node is kept.
+    ORBroker broker
+    // The rest of the chain; EMPTY at its end.
+    BrokerNode next
+
+    /// Creates a node owning an unconnected broker named `name` over the database at `path`.
+    INIT(REFERENCE String name, REFERENCE String path) {
+        .broker := CREATE ORBroker(name, path)
+        .next = EMPTY
+    }
+}

@@ -1,0 +1,189 @@
+// ORBroker.ev — one database connection, shared by every Session on it (ormapping-design.md §5.1).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORMapping
+
+/// A name, the connection, and the RecursiveLock that keeps one task's transaction whole.
+/// The one genuinely shared object: Sessions on several tasks use the same broker.
+/// - `exec()` takes the lock around its statement, so it waits while another task holds a
+///   transaction, and never lands inside one.
+/// - A transaction holds the lock from its level-1 `begin()` to its end (`acquire()` /
+///   `release()`); the nested levels re-enter it.
+/// - `prepare()` needs the lock: a Statement stepped outside it would race.
+/// A file database runs in WAL mode; every database enforces foreign keys.
+SHARED CLASS ORBroker IMPLEMENTS Shareable {
+    // The name it is registered under; "" for the missing broker.
+    PRIVATE String brokerName
+    // The database file, or ":memory:".
+    PRIVATE String path
+    // The one connection every Session on this broker shares.
+    PRIVATE SQLite::Database db
+    // Held around each `exec()` and for a whole transaction.
+    PRIVATE RecursiveLock lock
+    // Whether `connect()` has succeeded.
+    PRIVATE boolean opened
+    // Whether sqlite3 reported WAL mode after `connect()` asked for it.
+    PRIVATE boolean wal
+    // How many statements `exec()` and `prepare()` have been asked to run.
+    PRIVATE int64 statements
+
+    /// Creates the "missing" broker that `ORMapper.brokerFor()` lends for an unknown name.
+    ///
+    /// It never opens; everything sent to it is the FAILURE "no broker by that name".
+    INIT() {
+        .brokerName = ""
+        .path = ""
+        .db := CREATE SQLite::Database(CREATE SQLite::DBString(), SQLite::DatabaseMode.IN_MEMORY)
+        .lock := CREATE RecursiveLock()
+        .opened = FALSE
+        .wal = FALSE
+        .statements = 0
+    }
+
+    /// Creates an unconnected broker named `name` over the database at `databasePath`.
+    ///
+    /// `databasePath` is a file, created if missing, or ":memory:" for a private in-memory
+    /// database. Nothing is opened until `connect()`.
+    INIT(REFERENCE String name, REFERENCE String databasePath) {
+        .brokerName := DUPLICATE name
+        .path := DUPLICATE databasePath
+        SQLite::DatabaseMode mode = SQLite::DatabaseMode.READ_WRITE_CREATE
+        IF databasePath->equals(":memory:") THEN { mode = SQLite::DatabaseMode.IN_MEMORY }
+        .db := CREATE SQLite::Database(databasePath INTO SQLite::DBString, mode)
+        .lock := CREATE RecursiveLock()
+        .opened = FALSE
+        .wal = FALSE
+        .statements = 0
+    }
+
+    /// Opens the database, turns foreign keys on, and puts a file database in WAL mode.
+    ///
+    /// SUCCESS if it is already open. A file system that refuses WAL is not an error: the
+    /// mode sqlite3 reports is kept, and `usesWAL()` is FALSE.
+    ///
+    /// Fails:   STATUS FAILURE ("no broker by that name") on the missing broker; ("broker
+    ///          '<name>' could not open <path>") when the open fails, sqlite3's own message
+    ///          dropped; ("could not turn foreign keys on"); sqlite3's message when the
+    ///          journal-mode switch fails. After either of the last two the connection stays
+    ///          open but the broker does not, so a retry fails as "could not open".
+    MODIFY METHOD connect() RETURNS STATUS {
+        IF .opened THEN { RETURN (SUCCESS) }
+        IF .brokerName->equals("") THEN { RETURN (FAILURE("no broker by that name")) }
+        IF .db->connect() IS FAILURE THEN {
+            RETURN (FAILURE(("broker '$1' could not open $2")->format(.brokerName, .path)))
+        }
+        IF .db->setForeignKeys(TRUE) IS FAILURE THEN { RETURN (FAILURE("could not turn foreign keys on")) }
+        IF NOT .path->equals(":memory:") THEN {
+            IF .db->setJournalMode(SQLite::JournalMode.WAL) THEN {
+                SQLite::JournalMode now = $RETURNED
+                .wal = (now == SQLite::JournalMode.WAL)
+            }
+            ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        }
+        .opened = TRUE
+        RETURN (SUCCESS)
+    }
+
+    /// Runs `sql` (one or more statements) under the lock.
+    ///
+    /// Waits while another thread holds the lock (a transaction on another task); on the
+    /// holder's own thread it re-enters, and so runs inside that thread's transaction.
+    /// Statements before a failing one stay run.
+    ///
+    /// Fails:   STATUS FAILURE when the broker is not open ("no broker by that name", or
+    ///          "broker '<name>' is not open"); sqlite3's message for a statement that fails to
+    ///          prepare or run (`SQLite::Database.exec()`).
+    MODIFY METHOD exec(REFERENCE String sql) RETURNS STATUS {
+        IF NOT .opened THEN { RETURN (notOpen()) }
+        .lock->acquire()
+        .statements = .statements + 1
+        STATUS result = SUCCESS
+        IF .db->exec(sql INTO SQLite::DBString) THEN { result = SUCCESS }
+        ELSE { result = FAILURE($ERR_MESSAGE) }
+        .lock->release()
+        RETURN (result)
+    }
+
+    /// Returns a Statement compiled from `sql`.
+    ///
+    /// Expects: the calling thread holds the lock (`acquire()`), and keeps it for as long as it
+    ///          uses the Statement.
+    /// Fails:   STATUS FAILURE when the broker is not open; ("MISUSE: prepare() needs the
+    ///          broker's lock; acquire() it first") when this thread does not hold the lock;
+    ///          sqlite3's message for SQL that fails to compile, or text that holds no
+    ///          statement (`SQLite::Database.prepare()`).
+    MODIFY METHOD prepare(REFERENCE String sql) RETURNS (SQLite::Statement stmt | STATUS status) {
+        IF NOT .opened THEN {
+            status = notOpen()
+            RETURN (status)
+        }
+        IF NOT .lock->isHeldByCurrentThread() THEN {
+            status = FAILURE("MISUSE: prepare() needs the broker's lock; acquire() it first")
+            RETURN (status)
+        }
+        .statements = .statements + 1
+        IF .db->prepare(sql INTO SQLite::DBString) THEN {
+            stmt := $RETURNED
+            RETURN (stmt)
+        }
+        ELSE { status = FAILURE($ERR_MESSAGE) }
+        RETURN (status)
+    }
+
+    /// Takes the lock, or takes it again. A transaction holds it from level 1's `begin()`.
+    ///
+    /// Waits while another thread holds it. Each acquire() needs its own release().
+    ///
+    /// Fails:   never.
+    MODIFY METHOD acquire() { .lock->acquire() }
+
+    /// Gives one level of the lock back.
+    ///
+    /// Expects: this thread holds the lock.
+    /// Fails:   PANIC LockError when this thread does not hold it.
+    MODIFY METHOD release() { .lock->release() }
+
+    /// Returns how many times this thread holds the lock; 0 if it doesn't.
+    ///
+    /// Fails:   never.
+    METHOD transactionDepth() RETURNS int32 {
+        IF .lock->isHeldByCurrentThread() THEN { RETURN (.lock->heldDepth()) }
+        RETURN (0)
+    }
+
+    /// Returns the name the broker is registered under; "" for the missing broker.
+    ///
+    /// Fails:   never.
+    METHOD name() RETURNS String { RETURN (.brokerName) }
+
+    /// Whether `connect()` has succeeded.
+    ///
+    /// Fails:   never.
+    METHOD isOpen() RETURNS boolean { RETURN (.opened) }
+
+    /// Whether the database runs in WAL mode; FALSE for an in-memory one.
+    ///
+    /// Fails:   never.
+    METHOD usesWAL() RETURNS boolean { RETURN (.wal) }
+
+    /// Returns how many times `exec()` and `prepare()` have reached the database, failed
+    /// statements included: not a call on a broker that isn't open, nor a `prepare()` without
+    /// the lock.
+    ///
+    /// Fails:   never.
+    METHOD statementCount() RETURNS int64 { RETURN (.statements) }
+
+    /// Returns "ORBroker", the Shareable kind name.
+    ///
+    /// Fails:   never.
+    METHOD shareableKind() RETURNS String { RETURN ("ORBroker") }
+
+    /// Returns the FAILURE for a broker that is not open.
+    PRIVATE METHOD notOpen() RETURNS STATUS {
+        IF .brokerName->equals("") THEN { RETURN (FAILURE("no broker by that name")) }
+        RETURN (FAILURE(("broker '$1' is not open")->format(.brokerName)))
+    }
+}

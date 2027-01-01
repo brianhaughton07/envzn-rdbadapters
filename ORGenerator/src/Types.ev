@@ -1,0 +1,27 @@
+// Types.ev — the .def types (ormapping-design.md §1.1).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE ORGenerator
+
+NAMESPACE Types {
+    /// Whether t is one of the eleven .def types (§1.1), matching case.
+    ///
+    /// Fails:   never.
+    METHOD isKnown(REFERENCE String t) RETURNS boolean {
+        String[] known := ["string", "wstring", "text", "int", "long", "double", "boolean", "date", "oidval", "binary", "blob"]
+        FOR (int64 i = 0; i < known.length; i++) {
+            IF known[i]->equals(t) THEN { RETURN (TRUE) }
+        }
+        RETURN (FALSE)
+    }
+
+    /// Whether t may be given a [len]: string[len], wstring[len], binary[len].
+    ///
+    /// Fails:   never.
+    METHOD takesLength(REFERENCE String t) RETURNS boolean {
+        RETURN (t->equals("string") OR t->equals("wstring") OR t->equals("binary"))
+    }
+}
